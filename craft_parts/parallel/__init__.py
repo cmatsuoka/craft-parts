@@ -16,13 +16,21 @@
 
 """Parallel lifecycle scheduling and execution primitives."""
 
+from .footprints import Footprint, PlanContext, Tier, footprint, resources
 from .scheduler import OrderedEmitter, Outcome, RunResult, Scheduler
 from .slot_executor import SlotExecutor
+from .tracker import PrerequisiteTracker
 
 __all__ = [
+    "Footprint",
     "OrderedEmitter",
     "Outcome",
+    "PlanContext",
+    "PrerequisiteTracker",
     "RunResult",
     "Scheduler",
     "SlotExecutor",
+    "Tier",
+    "footprint",
+    "resources",
 ]

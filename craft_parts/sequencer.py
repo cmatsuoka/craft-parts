@@ -24,12 +24,27 @@ from craft_parts.actions import Action, ActionProperties, ActionType
 from craft_parts.features import Features
 from craft_parts.infos import ProjectInfo, ProjectOptions, ProjectVarInfo
 from craft_parts.overlays import LayerHash, LayerStateManager
+from craft_parts.parallel.footprints import Footprint, PlanContext, Tier, footprint
+from craft_parts.parallel.tracker import PrerequisiteTracker
 from craft_parts.parts import Part, part_list_by_name, sort_parts
 from craft_parts.state_manager import StateManager, states
 from craft_parts.state_manager.state_manager import get_part_properties
 from craft_parts.steps import Step
 
 logger = logging.getLogger(__name__)
+
+
+def _restores_project_vars(project_vars: ProjectVarInfo | None, part_name: str) -> bool:
+    """Whether a SKIP action changes the project variables when executed."""
+    if project_vars is None:
+        return False
+    for value in project_vars.root.values():
+        if isinstance(value, ProjectVarInfo):
+            if _restores_project_vars(value, part_name):
+                return True
+        elif value.updated and value.part_name == part_name:
+            return True
+    return False
 
 
 class Sequencer:
@@ -71,6 +86,39 @@ class Sequencer:
             ):
                 self._overlay_viewers.add(part)
 
+        self._context = PlanContext.from_parts(
+            self._part_list,
+            viewers=self._overlay_viewers,
+            project_vars=self._project_info.project_vars,
+        )
+        self._reset_prerequisites()
+
+    def _reset_prerequisites(self) -> None:
+        self._tracker = PrerequisiteTracker()
+        self._footprints: list[Footprint] = []
+        self._sequencer_edges: list[frozenset[int]] = []
+        self._last_index: dict[tuple[str, Step], int] = {}
+
+    @property
+    def context(self) -> PlanContext:
+        """Return the part facts used to compute footprints."""
+        return self._context
+
+    @property
+    def prerequisites(self) -> list[frozenset[int]]:
+        """Return the prerequisites of each action in the last plan."""
+        return self._tracker.prerequisites
+
+    @property
+    def footprints(self) -> list[Footprint]:
+        """Return the footprint of each action in the last plan."""
+        return list(self._footprints)
+
+    @property
+    def sequencer_edges(self) -> list[frozenset[int]]:
+        """Return prerequisites known without footprints for the last plan."""
+        return list(self._sequencer_edges)
+
     def plan(
         self,
         target_step: Step,
@@ -90,6 +138,7 @@ class Sequencer:
             raise errors.FeatureError("Overlay step is not supported.")
 
         self._actions = []
+        self._reset_prerequisites()
         self._add_all_actions(target_step, part_names, rerun_target_step=rerun)
         return self._actions
 
@@ -408,6 +457,45 @@ class Sequencer:
                 properties=properties,
             )
         )
+        self._record_action(part, step, self._actions[-1])
+
+    def _known_edges(self, part: Part, step: Step) -> frozenset[int]:
+        """Return step-lattice and `after` edges from the latest occurrences."""
+        edges: set[int] = set()
+        for earlier in step.previous_steps():
+            index = self._last_index.get((part.name, earlier))
+            if index is not None:
+                edges.add(index)
+        for dependency in self._part_list:
+            if dependency.name not in part.dependencies:
+                continue
+            dependency_step = steps.dependency_prerequisite_step(
+                step, part=part, dependency=dependency
+            )
+            if dependency_step is None:
+                continue
+            index = self._last_index.get((dependency.name, dependency_step))
+            if index is not None:
+                edges.add(index)
+        return frozenset(edges)
+
+    def _record_action(self, part: Part, step: Step, action: Action) -> None:
+        """Record the footprint and prerequisites of a newly added action."""
+        if not isinstance(step, Step):
+            return
+        fp = footprint(
+            part.name,
+            step.name,
+            action.action_type.name,
+            self._context,
+            Tier.COARSE,
+            has_project_vars=_restores_project_vars(action.project_vars, part.name),
+        )
+        known = self._known_edges(part, step)
+        self._footprints.append(fp)
+        self._sequencer_edges.append(known)
+        self._tracker.add(fp, extra=known)
+        self._last_index[(part.name, step)] = len(self._actions) - 1
 
     def _ensure_overlay_consistency(
         self,
