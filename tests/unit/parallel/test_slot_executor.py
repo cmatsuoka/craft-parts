@@ -1,0 +1,351 @@
+# -*- Mode:Python; indent-tabs-mode:nil; tab-width:4 -*-
+#
+# Copyright 2026 Canonical Ltd.
+#
+# This program is free software; you can redistribute it and/or
+# modify it under the terms of the GNU Lesser General Public
+# License version 3 as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+"""Tests for parallel lifecycle scheduling and slot execution."""
+
+from __future__ import annotations
+
+import os
+import random
+import time
+from concurrent.futures import Future
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+import pytest
+from craft_parts.parallel import scheduler
+from craft_parts.parallel.scheduler import (
+    OrderedEmitter,
+    Outcome,
+    Scheduler,
+)
+from craft_parts.parallel.slot_executor import SlotExecutor
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+class ScriptedPool:
+    """Complete outstanding futures in a deterministic scripted order."""
+
+    def __init__(self, monkeypatch, script=None):
+        self._script = list(script or [])
+        self._outstanding: dict[int, Future[Outcome]] = {}
+        self.launched: list[int] = []
+        monkeypatch.setattr(scheduler, "wait", self.wait)
+
+    def launch(self, index: int) -> Future[Outcome]:
+        future: Future[Outcome] = Future()
+        self._outstanding[index] = future
+        self.launched.append(index)
+        return future
+
+    def wait(self, futures, return_when=None):
+        assert return_when is scheduler.FIRST_COMPLETED
+        index, ok = next(
+            (
+                (candidate, success)
+                for candidate, success in self._script
+                if candidate in self._outstanding
+            ),
+            (next(iter(self._outstanding)), True),
+        )
+        self._script = [item for item in self._script if item != (index, ok)]
+        future = self._outstanding.pop(index)
+        future.set_result(Outcome(index, ok=ok))
+        return {future}, set()
+
+
+class _Part:
+    def __init__(
+        self,
+        name: str,
+        *,
+        has_overlay: bool = False,
+        organizes_to_overlay: bool = False,
+        after: tuple[str, ...] = (),
+    ) -> None:
+        self.name = name
+        self.has_overlay = has_overlay
+        self.organizes_to_overlay = organizes_to_overlay
+        self.spec = SimpleNamespace(after=list(after))
+        self.dependencies = list(after)
+
+
+def _part(
+    name: str,
+    *,
+    has_overlay: bool = False,
+    organizes_to_overlay: bool = False,
+    after: tuple[str, ...] = (),
+) -> _Part:
+    return _Part(
+        name,
+        has_overlay=has_overlay,
+        organizes_to_overlay=organizes_to_overlay,
+        after=after,
+    )
+
+
+def test_serial_lowest_runs_random_backward_dags_in_order(monkeypatch) -> None:
+    rng = random.Random(42)  # noqa: S311 - deterministic test data
+    for _ in range(50):
+        count = rng.randint(1, 12)
+        prerequisites = [set() for _ in range(count)]
+        for index in range(count):
+            for earlier in range(index):
+                if rng.random() < 0.25:
+                    prerequisites[index].add(earlier)
+        pool = ScriptedPool(monkeypatch)
+        outcomes = Scheduler(prerequisites, slots=1).run(pool.launch)
+        assert pool.launched == list(range(count))
+        assert all(outcome is not None and outcome.ok for outcome in outcomes)
+
+
+def test_slots_bound(monkeypatch) -> None:
+    pool = ScriptedPool(monkeypatch)
+    running = 0
+    peak = 0
+
+    def launch(index):
+        nonlocal peak, running
+        running += 1
+        peak = max(peak, running)
+        return pool.launch(index)
+
+    def on_done(outcome):
+        nonlocal running
+        running -= 1
+
+    Scheduler([set() for _ in range(10)], slots=3).run(launch, on_done)
+    assert peak == 3
+
+
+def test_failure_drain_keeps_lower_ready_actions(monkeypatch) -> None:
+    pool = ScriptedPool(
+        monkeypatch, script=[(0, True), (1, True), (4, False), (2, True), (3, True)]
+    )
+    outcomes = Scheduler([set() for _ in range(6)], slots=3).run(pool.launch)
+    assert outcomes[4] is not None
+    assert not outcomes[4].ok
+    assert outcomes[3] is not None
+    assert outcomes[3].ok
+    assert outcomes[5] is None
+
+
+def test_any_policy_runs_every_action(monkeypatch) -> None:
+    pool = ScriptedPool(monkeypatch)
+    outcomes = Scheduler([set() for _ in range(8)], slots=2, policy="any").run(
+        pool.launch
+    )
+    assert sorted(pool.launched) == list(range(8))
+    assert all(outcome is not None and outcome.ok for outcome in outcomes)
+
+
+def test_forward_prerequisite_is_rejected() -> None:
+    with pytest.raises(ValueError, match="forward prerequisite"):
+        Scheduler([{1}, set()], slots=2)
+
+
+def test_emitter_orders_output(tmp_path: Path) -> None:
+    written = []
+    emitter = OrderedEmitter(
+        4, lambda index, out, err: written.append((index, out, err))
+    )
+    for index in (2, 0, 1, 3):
+        out_path = tmp_path / f"{index}.out"
+        err_path = tmp_path / f"{index}.err"
+        out_path.write_text(f"o{index}")
+        err_path.write_text(f"e{index}")
+        emitter.add(Outcome(index, ok=True, out_path=out_path, err_path=err_path))
+    emitter.close()
+    assert written == [(i, f"o{i}", f"e{i}") for i in range(4)]
+
+
+def test_emitter_stops_at_failure(tmp_path: Path) -> None:
+    written = []
+    emitter = OrderedEmitter(4, lambda index, out, err: written.append(index))
+    emitter.add(Outcome(2, ok=False))
+    emitter.add(Outcome(0, ok=True))
+    emitter.add(Outcome(1, ok=True))
+    emitter.add(Outcome(3, ok=True))
+    emitter.close()
+    assert written == [0, 1, 2]
+
+
+def test_slot_executor_captures_worker_output(tmp_path: Path) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="first"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="second"),
+    ]
+
+    class Executor:
+        def execute(self, action):
+            (tmp_path / f"{action.label}.pid").write_text(str(os.getpid()))
+            os.write(1, f"{action.label}\n".encode())
+
+    emitted = []
+    context = SimpleNamespace(_executor=Executor())
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), {0}],
+        slots=1,
+        log_dir=tmp_path / "logs",
+        emit=lambda index, out, err: emitted.append((index, out, err)),
+    ).run()
+
+    assert [outcome.ok for outcome in result.outcomes if outcome is not None] == [
+        True,
+        True,
+    ]
+    assert emitted == [(0, "first\n", ""), (1, "second\n", "")]
+    assert result.events == [
+        ("start", 0),
+        ("finish", 0),
+        ("start", 1),
+        ("finish", 1),
+    ]
+    parent_pid = os.getpid()
+    for label in ("first", "second"):
+        assert int((tmp_path / f"{label}.pid").read_text()) != parent_pid
+
+
+def test_slot_executor_runs_actions_concurrently(tmp_path: Path) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+    ]
+
+    class Executor:
+        def execute(self, action):
+            (tmp_path / f"{action.label}.started").write_text("started")
+            deadline = time.monotonic() + 5
+            while not (
+                (tmp_path / "a.started").exists() and (tmp_path / "b.started").exists()
+            ):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("actions did not overlap")
+                time.sleep(0.01)
+
+    context = SimpleNamespace(_executor=Executor())
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+    ).run()
+
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert result.max_concurrent == 2
+
+
+def test_slot_executor_records_worker_failure(tmp_path: Path) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="fail"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="skip"),
+    ]
+
+    class Executor:
+        def execute(self, action):
+            if action.label == "fail":
+                raise RuntimeError("worker failed")
+
+    context = SimpleNamespace(_executor=Executor())
+    result = SlotExecutor(
+        context, actions, [set(), set()], slots=1, log_dir=tmp_path / "logs"
+    ).run()
+
+    assert result.failure_index == 0
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].error_type == "RuntimeError"
+    assert result.outcomes[0].error_message == "worker failed"
+    assert result.outcomes[1] is None
+
+
+def test_slot_executor_rejects_overlay_step(tmp_path: Path) -> None:
+    action = SimpleNamespace(step=SimpleNamespace(name="OVERLAY"))
+    context = SimpleNamespace(_executor=None)
+
+    with pytest.raises(NotImplementedError, match="overlay"):
+        SlotExecutor(context, [action], [set()], slots=1, log_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("part_name", "step_name"),
+    [
+        ("overlay", "BUILD"),
+        ("overlay", "STAGE"),
+        ("viewer", "BUILD"),
+        ("organized", "STAGE"),
+    ],
+)
+def test_slot_executor_rejects_overlay_touching_actions(
+    tmp_path: Path, part_name: str, step_name: str
+) -> None:
+    overlay = _part("overlay", has_overlay=True)
+    viewer = _part("viewer", after=("overlay",))
+    organized = _part("organized", organizes_to_overlay=True)
+    part_list = [overlay, viewer, organized]
+    action = SimpleNamespace(
+        part_name=part_name,
+        step=SimpleNamespace(name=step_name),
+    )
+    context = SimpleNamespace(_executor=SimpleNamespace(_part_list=part_list))
+
+    with pytest.raises(NotImplementedError, match="overlay"):
+        SlotExecutor(context, [action], [set()], slots=2, log_dir=tmp_path)
+
+
+def test_slot_executor_rejects_rerun_actions(tmp_path: Path) -> None:
+    action = SimpleNamespace(
+        part_name="plain",
+        step=SimpleNamespace(name="PULL"),
+        action_type=SimpleNamespace(name="RERUN"),
+    )
+    part = _part("plain")
+    context = SimpleNamespace(_executor=SimpleNamespace(_part_list=[part]))
+
+    with pytest.raises(NotImplementedError, match="overlay"):
+        SlotExecutor(context, [action], [set()], slots=2, log_dir=tmp_path)
+
+
+def test_slot_executor_allows_plain_part_action(tmp_path: Path) -> None:
+    action = SimpleNamespace(
+        part_name="plain",
+        step=SimpleNamespace(name="BUILD"),
+    )
+    part = _part("plain")
+    executed = []
+
+    class Executor:
+        _part_list = [part]
+
+        def execute(self, action):
+            executed.append(action)
+
+    result = SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        [action],
+        [set()],
+        slots=1,
+        log_dir=tmp_path / "logs",
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    assert executed == []  # executed in the worker process, not the parent

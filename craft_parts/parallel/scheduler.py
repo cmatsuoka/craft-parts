@@ -1,9 +1,20 @@
-"""Pure scheduling primitives for parallel lifecycle execution.
+# -*- Mode:Python; indent-tabs-mode:nil; tab-width:4 -*-
+#
+# Copyright 2026 Canonical Ltd.
+#
+# This program is free software; you can redistribute it and/or
+# modify it under the terms of the GNU Lesser General Public
+# License version 3 as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-The scheduler only chooses when a planned action may start.  It does not
-execute actions or inspect craft-parts state, which keeps its semantics
-independent from the process-pool implementation that will use it later.
-"""
+"""Pure scheduling primitives for parallel lifecycle execution."""
 
 from __future__ import annotations
 
@@ -15,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
-__all__ = ["OrderedEmitter", "Outcome", "Scheduler"]
+__all__ = ["OrderedEmitter", "Outcome", "RunResult", "Scheduler"]
 
 
 @dataclass(frozen=True)
@@ -146,3 +157,30 @@ def _read(path: Path | None) -> str:
     if path is None:
         return ""
     return path.read_text(errors="replace")
+
+
+@dataclass
+class RunResult:
+    """Results and completion trace from a slot executor run."""
+
+    outcomes: list[Outcome | None]
+    events: list[tuple[str, int]]
+
+    @property
+    def failure_index(self) -> int | None:
+        """Return the lowest failed action index, if any."""
+        failed = sorted(
+            outcome.index
+            for outcome in self.outcomes
+            if outcome is not None and not outcome.ok
+        )
+        return failed[0] if failed else None
+
+    @property
+    def max_concurrent(self) -> int:
+        """Return the peak number of running actions in the trace."""
+        current = peak = 0
+        for kind, _ in self.events:
+            current += 1 if kind == "start" else -1
+            peak = max(peak, current)
+        return peak

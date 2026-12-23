@@ -1,0 +1,201 @@
+# -*- Mode:Python; indent-tabs-mode:nil; tab-width:4 -*-
+#
+# Copyright 2026 Canonical Ltd.
+#
+# This program is free software; you can redistribute it and/or
+# modify it under the terms of the GNU Lesser General Public
+# License version 3 as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# Lesser General Public License for more details.
+#
+# You should have received a copy of the GNU Lesser General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+"""Execute lifecycle plans through forked worker processes."""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import sys
+import traceback
+from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import contextmanager
+from typing import TYPE_CHECKING
+
+from craft_parts.parts import has_overlay_visibility
+
+from .scheduler import OrderedEmitter, Outcome, RunResult, Scheduler
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Generator, Sequence
+    from pathlib import Path
+    from typing import Any
+
+    from craft_parts.parts import Part
+
+__all__ = ["SlotExecutor"]
+
+
+_WORKER_EXECUTOR: Any = None
+_WORKER_ACTIONS: list[Any] | None = None
+_WORKER_LOG_DIR: Path | None = None
+
+
+@contextmanager
+def _capture_fds(out_path: Path, err_path: Path) -> Generator[None]:
+    """Capture process and subprocess output by redirecting file descriptors."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_out, saved_err = os.dup(1), os.dup(2)
+    try:
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            os.dup2(out.fileno(), 1)
+            os.dup2(err.fileno(), 2)
+            try:
+                yield
+            finally:
+                sys.stdout.flush()
+                sys.stderr.flush()
+    finally:
+        os.dup2(saved_out, 1)
+        os.dup2(saved_err, 2)
+        os.close(saved_out)
+        os.close(saved_err)
+
+
+def _worker_run(index: int) -> Outcome:
+    """Execute one action using state inherited from the parent process."""
+    if _WORKER_EXECUTOR is None or _WORKER_ACTIONS is None or _WORKER_LOG_DIR is None:
+        raise RuntimeError("parallel worker was not initialized")
+    out_path = _WORKER_LOG_DIR / f"{index:04d}.out"
+    err_path = _WORKER_LOG_DIR / f"{index:04d}.err"
+    try:
+        with _capture_fds(out_path, err_path):
+            _WORKER_EXECUTOR.execute(_WORKER_ACTIONS[index])
+    except BaseException as exc:  # noqa: BLE001 - return worker failures
+        (_WORKER_LOG_DIR / f"{index:04d}.traceback").write_text(traceback.format_exc())
+        return Outcome(
+            index,
+            ok=False,
+            error_type=type(exc).__name__,
+            error_message=str(exc),
+            out_path=out_path,
+            err_path=err_path,
+        )
+    return Outcome(index, ok=True, out_path=out_path, err_path=err_path)
+
+
+def _get_part_list(execution_context: object) -> list[Part]:
+    executor = getattr(execution_context, "_executor", None)
+    return list(getattr(executor, "_part_list", ()))
+
+
+def _action_touches_overlay(action: object, part_list: list[Part]) -> bool:
+    step_name = getattr(getattr(action, "step", None), "name", None)
+    action_type_name = getattr(getattr(action, "action_type", None), "name", None)
+    if step_name == "OVERLAY" or action_type_name == "RERUN":
+        return True
+    if action_type_name == "SKIP":
+        return False
+
+    part_name = getattr(action, "part_name", None)
+    part = next(
+        (
+            candidate
+            for candidate in part_list
+            if getattr(candidate, "name", None) == part_name
+        ),
+        None,
+    )
+    if part is None:
+        return False
+
+    has_overlay = bool(getattr(part, "has_overlay", False))
+    organizes_to_overlay = bool(getattr(part, "organizes_to_overlay", False))
+    if step_name == "STAGE":
+        return has_overlay or organizes_to_overlay
+    if step_name == "BUILD":
+        return (
+            has_overlay
+            or organizes_to_overlay
+            or has_overlay_visibility(part, part_list=part_list)
+        )
+    return False
+
+
+class SlotExecutor:
+    """Execute a saved action plan through forked worker processes.
+
+    Overlay-touching actions are rejected in this phase because the overlay
+    manager keeps mount and layer state in the parent process.  The execution
+    context's private executor is inherited by forked workers; only plan
+    indices and result records cross the process boundary.
+    """
+
+    def __init__(
+        self,
+        execution_context,  # noqa: ANN001
+        actions: Sequence[Any],
+        prerequisites: Sequence[Collection[int]],
+        *,
+        slots: int,
+        log_dir: Path,
+        policy: str = "lowest",
+        emit: Callable[[int, str, str], None] | None = None,
+    ) -> None:
+        if len(actions) != len(prerequisites):
+            raise ValueError("actions and prerequisites must have the same length")
+        part_list = _get_part_list(execution_context)
+        if any(_action_touches_overlay(action, part_list) for action in actions):
+            raise NotImplementedError("actions touching the overlay are not supported")
+        self._context = execution_context
+        self._actions = list(actions)
+        self._prerequisites = list(prerequisites)
+        self._slots = slots
+        self._policy = policy
+        self._log_dir = log_dir
+        self._emit = emit or self._default_emit
+
+    def run(self) -> RunResult:
+        """Execute the plan and emit captured output in plan order."""
+        global _WORKER_EXECUTOR, _WORKER_ACTIONS, _WORKER_LOG_DIR  # noqa: PLW0603
+        self._log_dir.mkdir(parents=True, exist_ok=True)
+        _WORKER_EXECUTOR = self._context._executor  # noqa: SLF001
+        _WORKER_ACTIONS = self._actions
+        _WORKER_LOG_DIR = self._log_dir
+
+        events: list[tuple[str, int]] = []
+        emitter = OrderedEmitter(len(self._actions), self._emit)
+        scheduler = Scheduler(self._prerequisites, self._slots, self._policy)
+        context = multiprocessing.get_context("fork")
+        with ProcessPoolExecutor(max_workers=self._slots, mp_context=context) as pool:
+
+            def launch(index: int) -> Future[Outcome]:
+                events.append(("start", index))
+                return pool.submit(_worker_run, index)
+
+            def on_done(outcome: Outcome) -> None:
+                events.append(("finish", outcome.index))
+                emitter.add(outcome)
+
+            outcomes = scheduler.run(launch, on_done)
+
+        emitter.close()
+        return RunResult(outcomes, events)
+
+    def _default_emit(
+        self,
+        index: int,  # noqa: ARG002
+        out_text: str,
+        err_text: str,
+    ) -> None:
+        if out_text:
+            sys.stdout.write(out_text)
+            sys.stdout.flush()
+        if err_text:
+            sys.stderr.write(err_text)
+            sys.stderr.flush()
