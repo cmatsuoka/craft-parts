@@ -61,14 +61,15 @@ class PrerequisiteTracker:
                 pre.add(writer)
         for res in fp.writes:
             pre |= self._readers[res]
+        if any(prereq >= index for prereq in pre):
+            raise ValueError(f"forward prerequisite for action {index}")
+
         for res in fp.writes:
             self._last_writer[res] = index
             self._readers[res] = set()
         for res in fp.reads - fp.writes:
             self._readers[res].add(index)
 
-        if any(prereq >= index for prereq in pre):
-            raise ValueError(f"forward prerequisite for action {index}")
         result = frozenset(pre)
         self._prerequisites.append(result)
         return result

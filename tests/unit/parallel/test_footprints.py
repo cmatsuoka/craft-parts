@@ -141,7 +141,7 @@ def test_rerun_cleans_shared_trees():
 
 def test_rerun_strict_cleans_own_trees():
     f = footprint("b", "PULL", "RERUN", CTX, Tier.PER_PART_PRIME)
-    assert {stage_of("b"), prime_of("b")} <= f.writes
+    assert {OVERLAY, inst("b"), stage_of("b"), prime_of("b")} <= f.writes
     assert STAGE not in f.writes
 
 

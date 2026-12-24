@@ -257,6 +257,10 @@ def footprint(  # noqa: PLR0912, PLR0915
         order = ["PULL", "OVERLAY", "BUILD", "STAGE", "PRIME"]
         cleaned = set(order[order.index(step) :])
         reads.add(OVERLAY)
+        if "OVERLAY" in cleaned:
+            writes.add(OVERLAY)
+        if "BUILD" in cleaned:
+            writes.add(inst(part))
         if "STAGE" in cleaned:
             reads.add(inst(part))
             if strict:

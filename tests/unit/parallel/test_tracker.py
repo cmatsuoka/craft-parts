@@ -65,3 +65,5 @@ def test_forward_extra_edge_rejected():
     t = PrerequisiteTracker()
     with pytest.raises(ValueError, match="forward"):
         t.add(fp(), extra=frozenset({0}))
+
+    assert t.add(fp(writes={"r"})) == frozenset()
