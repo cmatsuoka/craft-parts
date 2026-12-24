@@ -18,8 +18,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import random
+import sys
 import time
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -27,6 +29,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from craft_parts.parallel import scheduler
+from craft_parts.parallel.footprints import Footprint
 from craft_parts.parallel.scheduler import (
     OrderedEmitter,
     Outcome,
@@ -98,6 +101,10 @@ def _part(
         organizes_to_overlay=organizes_to_overlay,
         after=after,
     )
+
+
+def _footprints(count: int) -> list[Footprint]:
+    return [Footprint(reads=frozenset(), writes=frozenset()) for _ in range(count)]
 
 
 def test_serial_lowest_runs_random_backward_dags_in_order(monkeypatch) -> None:
@@ -205,6 +212,7 @@ def test_slot_executor_captures_worker_output(tmp_path: Path) -> None:
         [set(), {0}],
         slots=1,
         log_dir=tmp_path / "logs",
+        footprints=_footprints(len(actions)),
         emit=lambda index, out, err: emitted.append((index, out, err)),
     ).run()
 
@@ -248,6 +256,7 @@ def test_slot_executor_runs_actions_concurrently(tmp_path: Path) -> None:
         [set(), set()],
         slots=2,
         log_dir=tmp_path / "logs",
+        footprints=_footprints(len(actions)),
     ).run()
 
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
@@ -267,7 +276,12 @@ def test_slot_executor_records_worker_failure(tmp_path: Path) -> None:
 
     context = SimpleNamespace(_executor=Executor())
     result = SlotExecutor(
-        context, actions, [set(), set()], slots=1, log_dir=tmp_path / "logs"
+        context,
+        actions,
+        [set(), set()],
+        slots=1,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(len(actions)),
     ).run()
 
     assert result.failure_index == 0
@@ -277,12 +291,25 @@ def test_slot_executor_records_worker_failure(tmp_path: Path) -> None:
     assert result.outcomes[1] is None
 
 
-def test_slot_executor_rejects_overlay_step(tmp_path: Path) -> None:
+def test_slot_executor_runs_overlay_step_in_parent(tmp_path: Path) -> None:
     action = SimpleNamespace(step=SimpleNamespace(name="OVERLAY"))
-    context = SimpleNamespace(_executor=None)
+    executed = []
 
-    with pytest.raises(NotImplementedError, match="overlay"):
-        SlotExecutor(context, [action], [set()], slots=1, log_dir=tmp_path)
+    class Executor:
+        def execute(self, value, **_kwargs):
+            executed.append(value)
+
+    result = SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        [action],
+        [set()],
+        slots=2,
+        log_dir=tmp_path,
+        footprints=_footprints(1),
+    ).run()
+
+    assert executed == [action]
+    assert result.max_concurrent == 1
 
 
 @pytest.mark.parametrize(
@@ -294,7 +321,7 @@ def test_slot_executor_rejects_overlay_step(tmp_path: Path) -> None:
         ("organized", "STAGE"),
     ],
 )
-def test_slot_executor_rejects_overlay_touching_actions(
+def test_slot_executor_serializes_overlay_touching_actions(
     tmp_path: Path, part_name: str, step_name: str
 ) -> None:
     overlay = _part("overlay", has_overlay=True)
@@ -305,23 +332,98 @@ def test_slot_executor_rejects_overlay_touching_actions(
         part_name=part_name,
         step=SimpleNamespace(name=step_name),
     )
-    context = SimpleNamespace(_executor=SimpleNamespace(_part_list=part_list))
+    executed = []
 
-    with pytest.raises(NotImplementedError, match="overlay"):
-        SlotExecutor(context, [action], [set()], slots=2, log_dir=tmp_path)
+    def execute(value, **_kwargs):
+        executed.append(value)
+
+    context = SimpleNamespace(
+        _executor=SimpleNamespace(_part_list=part_list, execute=execute)
+    )
+
+    result = SlotExecutor(
+        context, [action], [set()], slots=2, log_dir=tmp_path, footprints=_footprints(1)
+    ).run()
+
+    assert executed == [action]
+    assert result.max_concurrent == 1
 
 
-def test_slot_executor_rejects_rerun_actions(tmp_path: Path) -> None:
+def test_slot_executor_serializes_rerun_actions(tmp_path: Path) -> None:
     action = SimpleNamespace(
         part_name="plain",
         step=SimpleNamespace(name="PULL"),
         action_type=SimpleNamespace(name="RERUN"),
     )
     part = _part("plain")
-    context = SimpleNamespace(_executor=SimpleNamespace(_part_list=[part]))
+    executed = []
 
-    with pytest.raises(NotImplementedError, match="overlay"):
-        SlotExecutor(context, [action], [set()], slots=2, log_dir=tmp_path)
+    def execute(value, **_kwargs):
+        executed.append(value)
+
+    context = SimpleNamespace(
+        _executor=SimpleNamespace(_part_list=[part], execute=execute)
+    )
+
+    result = SlotExecutor(
+        context, [action], [set()], slots=2, log_dir=tmp_path, footprints=_footprints(1)
+    ).run()
+
+    assert executed == [action]
+    assert result.max_concurrent == 1
+
+
+def test_slot_executor_serializes_project_vars_touching_plans(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    action = SimpleNamespace(
+        part_name="plain",
+        step=SimpleNamespace(name="BUILD"),
+        action_type=SimpleNamespace(name="RUN"),
+    )
+    footprint = SimpleNamespace(reads=frozenset({"project-vars"}), writes=frozenset())
+    executed = []
+
+    def execute(value, **_kwargs):
+        executed.append(value)
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+
+    with caplog.at_level(logging.WARNING, logger="craft_parts.parallel.slot_executor"):
+        result = SlotExecutor(
+            context,
+            [action],
+            [set()],
+            slots=2,
+            log_dir=tmp_path,
+            footprints=[footprint],
+        ).run()
+
+    assert executed == [action]
+    assert result.max_concurrent == 1
+    assert "project variables" in caplog.text
+
+
+def test_slot_executor_falls_back_without_fork(monkeypatch, tmp_path: Path) -> None:
+    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
+    executed = []
+
+    class Executor:
+        def execute(self, value, **_kwargs):
+            executed.append(value)
+
+    monkeypatch.setattr("multiprocessing.get_all_start_methods", lambda: ["spawn"])
+    result = SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        [action],
+        [set()],
+        slots=2,
+        log_dir=tmp_path,
+        footprints=_footprints(1),
+    ).run()
+
+    assert executed == [action]
+    assert result.max_concurrent == 1
 
 
 def test_slot_executor_allows_plain_part_action(tmp_path: Path) -> None:
@@ -344,8 +446,80 @@ def test_slot_executor_allows_plain_part_action(tmp_path: Path) -> None:
         [set()],
         slots=1,
         log_dir=tmp_path / "logs",
+        footprints=_footprints(1),
     ).run()
 
     assert result.outcomes[0] is not None
     assert result.outcomes[0].ok
     assert executed == []  # executed in the worker process, not the parent
+
+
+def test_slot_executor_serial_fallback_forwards_streams(tmp_path: Path) -> None:
+    action = SimpleNamespace(
+        part_name="plain",
+        step=SimpleNamespace(name="BUILD"),
+        action_type=SimpleNamespace(name="RUN"),
+    )
+    calls = []
+
+    def execute(value, **kwargs):
+        calls.append((value, kwargs))
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    SlotExecutor(
+        context,
+        [action],
+        [set()],
+        slots=2,
+        log_dir=tmp_path,
+        footprints=[Footprint(reads=frozenset({"project-vars"}), writes=frozenset())],
+        stdout=sys.stdout,
+        stderr=sys.stderr,
+    ).run()
+
+    assert calls == [(action, {"stdout": sys.stdout, "stderr": sys.stderr})]
+
+
+def test_slot_executor_clears_stale_logs(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "0001.traceback").write_text("stale")
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="fail"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="ok"),
+    ]
+
+    class Executor:
+        def execute(self, action):
+            if action.label == "fail":
+                raise RuntimeError("boom")
+
+    result = SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        actions,
+        [set(), set()],
+        slots=1,
+        log_dir=logs,
+        footprints=_footprints(len(actions)),
+    ).run()
+
+    assert result.failure_index == 0
+    assert not (logs / "0001.traceback").exists()
+
+
+def test_emitter_ignores_missing_output_files(tmp_path: Path) -> None:
+    written = []
+    emitter = OrderedEmitter(
+        1, lambda index, out, err: written.append((index, out, err))
+    )
+    emitter.add(
+        Outcome(
+            0,
+            ok=True,
+            out_path=tmp_path / "missing.out",
+            err_path=tmp_path / "missing.err",
+        )
+    )
+    emitter.close()
+
+    assert written == [(0, "", "")]

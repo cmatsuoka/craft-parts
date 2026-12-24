@@ -775,6 +775,45 @@ class InvalidAction(PartsError):  # noqa: N818
         super().__init__(brief=brief)
 
 
+class ParallelExecutionError(PartsError):
+    """A parallel execution request does not match the saved lifecycle plan."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+        super().__init__(brief=message)
+
+
+class ParallelActionError(PartsError):
+    """An action failed while executing a lifecycle plan in parallel.
+
+    :param description: Short description of the failed action.
+    :param error_type: Name of the exception raised by the action.
+    :param error_message: Message of the exception raised by the action.
+    :param log_file: Path to the saved traceback, if available.
+    """
+
+    def __init__(
+        self,
+        description: str,
+        error_type: str,
+        error_message: str,
+        log_file: Path | None = None,
+    ) -> None:
+        self.description = description
+        self.error_type = error_type
+        self.error_message = error_message
+        self.log_file = log_file
+        brief = (
+            f"Failed to execute action {description}: {error_type}: {error_message}."
+        )
+        details = (
+            f"A traceback of the failure was saved to {log_file}."
+            if log_file is not None
+            else None
+        )
+        super().__init__(brief=brief, details=details)
+
+
 class OverlayPlatformError(PartsError):
     """A project using overlays was processed on a non-Linux platform."""
 

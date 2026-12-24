@@ -149,9 +149,18 @@ def _do_step(lcm: craft_parts.LifecycleManager, options: argparse.Namespace) -> 
             print("No actions to execute.")
         sys.exit()
 
-    with lcm.action_executor() as ctx:
-        for action in actions:
-            if options.show_skipped or action.action_type != ActionType.SKIP:
+    with lcm.action_executor(slots=options.slots) as ctx:
+        to_execute = [
+            action
+            for action in actions
+            if options.show_skipped or action.action_type != ActionType.SKIP
+        ]
+        if options.slots > 1:
+            for action in to_execute:
+                print(f"Execute: {_action_message(action)}")
+            ctx.execute(to_execute, stdout=output_stream, stderr=output_stream)
+        else:
+            for action in to_execute:
                 print(f"Execute: {_action_message(action)}")
                 ctx.execute(action, stdout=output_stream, stderr=output_stream)
 
@@ -316,6 +325,13 @@ def _parse_arguments() -> argparse.Namespace:
         "--trace",
         action="store_true",
         help="Enable debug messages.",
+    )
+    parser.add_argument(
+        "--slots",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Use N process slots for lifecycle execution. Default is 1.",
     )
     parser.add_argument(
         "--version",

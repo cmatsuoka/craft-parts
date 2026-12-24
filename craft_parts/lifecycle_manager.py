@@ -249,6 +249,7 @@ class LifecycleManager:
             use_host_sources=use_host_sources,
             build_environment=build_environment,
         )
+        self._last_plan: list[Action] | None = None
         self._project_info = project_info
         # pylint: enable=too-many-locals
 
@@ -297,15 +298,28 @@ class LifecycleManager:
         :return: The list of :class:`Action` objects that should be executed in
             order to reach the target step for the specified parts.
         """
-        return self._sequencer.plan(target_step, part_names, rerun=rerun)
+        self._last_plan = self._sequencer.plan(target_step, part_names, rerun=rerun)
+        return self._last_plan
 
     def reload_state(self) -> None:
         """Reload the ephemeral state from disk."""
         self._sequencer.reload_state()
 
-    def action_executor(self) -> executor.ExecutionContext:
-        """Return a context manager for action execution."""
-        return executor.ExecutionContext(executor=self._executor)
+    def action_executor(self, *, slots: int = 1) -> executor.ExecutionContext:
+        """Return a context manager for action execution.
+
+        ``slots=1`` preserves the existing serial execution path. Higher
+        values opt into the experimental process-based executor.
+        """
+        if slots < 1:
+            raise ValueError("slots must be at least 1")
+        return executor.ExecutionContext(
+            executor=self._executor,
+            slots=slots,
+            actions=self._last_plan,
+            prerequisites=self._sequencer.prerequisites,
+            footprints=self._sequencer.footprints,
+        )
 
     def get_pull_assets(self, *, part_name: str) -> dict[str, Any] | None:
         """Return the part's pull state assets.

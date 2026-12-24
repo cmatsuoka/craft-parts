@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import sys
@@ -30,11 +31,14 @@ from craft_parts.parts import has_overlay_visibility
 
 from .scheduler import OrderedEmitter, Outcome, RunResult, Scheduler
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Sequence
     from pathlib import Path
     from typing import Any
 
+    from craft_parts.executor.step_handler import Stream
     from craft_parts.parts import Part
 
 __all__ = ["SlotExecutor"]
@@ -130,13 +134,14 @@ def _action_touches_overlay(action: object, part_list: list[Part]) -> bool:
 class SlotExecutor:
     """Execute a saved action plan through forked worker processes.
 
-    Overlay-touching actions are rejected in this phase because the overlay
-    manager keeps mount and layer state in the parent process.  The execution
-    context's private executor is inherited by forked workers; only plan
-    indices and result records cross the process boundary.
+    Overlay-touching plans stay in the parent process because the overlay
+    manager keeps mount and layer state there, and project-variable-touching
+    plans stay in the parent because project variable updates must be visible
+    to the parent process. The execution context's private executor is
+    otherwise inherited by forked workers.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         execution_context,  # noqa: ANN001
         actions: Sequence[Any],
@@ -144,14 +149,28 @@ class SlotExecutor:
         *,
         slots: int,
         log_dir: Path,
+        footprints: Sequence[Any],
         policy: str = "lowest",
         emit: Callable[[int, str, str], None] | None = None,
+        stdout: Stream = None,
+        stderr: Stream = None,
     ) -> None:
         if len(actions) != len(prerequisites):
             raise ValueError("actions and prerequisites must have the same length")
+        if len(footprints) != len(actions):
+            raise ValueError("footprints and actions must have the same length")
         part_list = _get_part_list(execution_context)
-        if any(_action_touches_overlay(action, part_list) for action in actions):
-            raise NotImplementedError("actions touching the overlay are not supported")
+        overlay_actions = any(
+            _action_touches_overlay(action, part_list) for action in actions
+        )
+        overlay_actions |= any(
+            "overlay" in (footprint.reads | footprint.writes)
+            for footprint in footprints
+        )
+        project_vars_actions = any(
+            "project-vars" in (footprint.reads | footprint.writes)
+            for footprint in footprints
+        )
         self._context = execution_context
         self._actions = list(actions)
         self._prerequisites = list(prerequisites)
@@ -159,18 +178,37 @@ class SlotExecutor:
         self._policy = policy
         self._log_dir = log_dir
         self._emit = emit or self._default_emit
+        self._stdout = stdout
+        self._stderr = stderr
+        self._serial_reasons: list[str] = []
+        if overlay_actions:
+            self._serial_reasons.append("overlay")
+        if project_vars_actions:
+            self._serial_reasons.append("project variables")
 
     def run(self) -> RunResult:
         """Execute the plan and emit captured output in plan order."""
-        global _WORKER_EXECUTOR, _WORKER_ACTIONS, _WORKER_LOG_DIR  # noqa: PLW0603
         self._log_dir.mkdir(parents=True, exist_ok=True)
+        self._clear_stale_logs()
+        scheduler = Scheduler(self._prerequisites, self._slots, self._policy)
+        if self._serial_reasons:
+            logger.warning(
+                "parallel execution is disabled for a plan touching %s; "
+                "executing serially",
+                " and ".join(self._serial_reasons),
+            )
+            return self._run_serial()
+        if "fork" not in multiprocessing.get_all_start_methods():
+            logger.warning("fork is unavailable; executing the parallel plan serially")
+            return self._run_serial()
+
+        global _WORKER_EXECUTOR, _WORKER_ACTIONS, _WORKER_LOG_DIR  # noqa: PLW0603
         _WORKER_EXECUTOR = self._context._executor  # noqa: SLF001
         _WORKER_ACTIONS = self._actions
         _WORKER_LOG_DIR = self._log_dir
 
         events: list[tuple[str, int]] = []
         emitter = OrderedEmitter(len(self._actions), self._emit)
-        scheduler = Scheduler(self._prerequisites, self._slots, self._policy)
         context = multiprocessing.get_context("fork")
         with ProcessPoolExecutor(max_workers=self._slots, mp_context=context) as pool:
 
@@ -185,6 +223,41 @@ class SlotExecutor:
             outcomes = scheduler.run(launch, on_done)
 
         emitter.close()
+        return RunResult(outcomes, events)
+
+    def _clear_stale_logs(self) -> None:
+        for index in range(len(self._actions)):
+            for suffix in ("out", "err", "traceback"):
+                (self._log_dir / f"{index:04d}.{suffix}").unlink(missing_ok=True)
+
+    def _run_serial(self) -> RunResult:
+        """Run a guarded plan in the parent process."""
+        outcomes: list[Outcome | None] = [None] * len(self._actions)
+        events: list[tuple[str, int]] = []
+        for index, action in enumerate(self._actions):
+            events.append(("start", index))
+            try:
+                self._context._executor.execute(  # noqa: SLF001
+                    action,
+                    stdout=self._stdout,
+                    stderr=self._stderr,
+                )
+            except Exception as exc:  # noqa: BLE001 - reported like workers
+                (self._log_dir / f"{index:04d}.traceback").write_text(
+                    traceback.format_exc()
+                )
+                outcome = Outcome(
+                    index,
+                    ok=False,
+                    error_type=type(exc).__name__,
+                    error_message=str(exc),
+                )
+            else:
+                outcome = Outcome(index, ok=True)
+            outcomes[index] = outcome
+            events.append(("finish", index))
+            if not outcome.ok:
+                break
         return RunResult(outcomes, events)
 
     def _default_emit(

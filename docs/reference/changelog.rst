@@ -47,6 +47,12 @@ New features:
   leads out of the project directory, as these may not exist in a managed
   build environment.
 
+- Lifecycle actions can now be executed in parallel with the new ``--slots``
+  command-line argument and the ``slots`` keyword argument of
+  ``LifecycleManager.action_executor()``. Action output is reported in plan
+  order, a failing action stops the run with an error, and plans that touch
+  overlays or project variables fall back to serial execution.
+
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
 

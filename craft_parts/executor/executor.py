@@ -18,9 +18,12 @@
 
 import itertools
 import logging
+import os
 import shutil
-from collections.abc import Iterable, Iterator
+import sys
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
+from typing import TextIO
 
 from typing_extensions import Self
 
@@ -29,6 +32,7 @@ from craft_parts.actions import Action, ActionType
 from craft_parts.infos import PartInfo, ProjectInfo, StepInfo
 from craft_parts.overlays import LayerHash, OverlayManager
 from craft_parts.packages import chisel
+from craft_parts.parallel.slot_executor import SlotExecutor
 from craft_parts.parts import Part, sort_parts
 from craft_parts.steps import Step
 from craft_parts.utils import os_utils
@@ -425,8 +429,23 @@ class ExecutionContext:
         self,
         *,
         executor: Executor,
+        slots: int = 1,
+        actions: list[Action] | None = None,
+        prerequisites: list[frozenset[int]] | None = None,
+        footprints: Sequence[object] | None = None,
     ) -> None:
+        if slots < 1:
+            raise ValueError("slots must be at least 1")
+        if actions is not None:
+            if prerequisites is not None and len(prerequisites) != len(actions):
+                raise ValueError("prerequisites and actions must have the same length")
+            if footprints is not None and len(footprints) != len(actions):
+                raise ValueError("footprints and actions must have the same length")
         self._executor = executor
+        self._slots = slots
+        self._actions = actions
+        self._prerequisites = prerequisites or []
+        self._footprints = footprints or []
 
     def __enter__(self) -> Self:
         self._executor.prologue()
@@ -447,6 +466,127 @@ class ExecutionContext:
         :param actions: An :class:`Action` object or list of :class:`Action`
            objects specifying steps to execute.
 
+        :raises ParallelActionError: If an action fails.
+        :raises ParallelExecutionError: If the action list doesn't match the
+           most recent plan.
         :raises InvalidActionException: If the action parameters are invalid.
         """
-        self._executor.execute(actions, stdout=stdout, stderr=stderr)
+        if self._slots <= 1 or isinstance(actions, Action):
+            self._executor.execute(actions, stdout=stdout, stderr=stderr)
+            return
+
+        if self._actions is None:
+            raise errors.ParallelExecutionError(_PARALLEL_PLAN_MESSAGE)
+        indices = _match_plan_subset(actions, self._actions)
+        if len(self._prerequisites) != len(self._actions) or len(
+            self._footprints
+        ) != len(self._actions):
+            raise errors.ParallelExecutionError(
+                "parallel execution requires the prerequisites and footprints "
+                "of the most recent plan"
+            )
+
+        log_dir = (
+            self._executor._project_info.dirs.work_dir / ".parallel-logs"  # noqa: SLF001
+        )
+        result = SlotExecutor(
+            self,
+            actions,
+            _subset_prerequisites(self._prerequisites, indices),
+            slots=self._slots,
+            log_dir=log_dir,
+            footprints=[self._footprints[i] for i in indices],
+            emit=_stream_emitter(stdout, stderr),
+            stdout=stdout,
+            stderr=stderr,
+        ).run()
+
+        for position, outcome in enumerate(result.outcomes):
+            if outcome is None or outcome.ok:
+                continue
+            log_file = log_dir / f"{position:04d}.traceback"
+            raise errors.ParallelActionError(
+                description=_describe_action(actions[position]),
+                error_type=outcome.error_type or "unknown error",
+                error_message=outcome.error_message or "",
+                log_file=log_file if log_file.exists() else None,
+            )
+
+
+_PARALLEL_PLAN_MESSAGE = (
+    "parallel execution requires the actions returned by the most recent "
+    "plan, in plan order"
+)
+
+
+def _match_plan_subset(actions: list[Action], plan: list[Action]) -> list[int]:
+    """Map actions to their plan positions, preserving plan order.
+
+    :raises ParallelExecutionError: If the actions aren't an ordered subset
+       of the plan.
+    """
+    indices: list[int] = []
+    cursor = 0
+    for action in actions:
+        while cursor < len(plan) and plan[cursor] is not action:
+            cursor += 1
+        if cursor == len(plan):
+            raise errors.ParallelExecutionError(_PARALLEL_PLAN_MESSAGE)
+        indices.append(cursor)
+        cursor += 1
+    return indices
+
+
+def _subset_prerequisites(
+    prerequisites: list[frozenset[int]], indices: list[int]
+) -> list[frozenset[int]]:
+    """Remap plan prerequisites to an executed subset of the plan.
+
+    Prerequisites that only connect through excluded actions are preserved
+    so the subset keeps the plan's causal ordering.
+    """
+    positions = {plan_index: pos for pos, plan_index in enumerate(indices)}
+    subset: list[frozenset[int]] = []
+    for plan_index in indices:
+        reachable: set[int] = set()
+        pending = list(prerequisites[plan_index])
+        while pending:
+            ancestor = pending.pop()
+            if ancestor in reachable:
+                continue
+            reachable.add(ancestor)
+            pending.extend(prerequisites[ancestor])
+        subset.append(
+            frozenset(
+                positions[ancestor] for ancestor in reachable if ancestor in positions
+            )
+        )
+    return subset
+
+
+def _describe_action(action: Action) -> str:
+    return f"{action.step.name.lower()} {action.part_name}"
+
+
+def _stream_emitter(stdout: Stream, stderr: Stream) -> Callable[[int, str, str], None]:
+    """Build an emitter compatible with the executor's stream arguments."""
+
+    def emit(_index: int, out_text: str, err_text: str) -> None:
+        _write_stream(stdout, out_text, sys.stdout)
+        _write_stream(stderr, err_text, sys.stderr)
+
+    return emit
+
+
+def _write_stream(stream: Stream, text: str, default: TextIO) -> None:
+    if not text:
+        return
+    target = default if stream is None else stream
+    if isinstance(target, int):
+        # subprocess sentinels such as DEVNULL, PIPE and STDOUT are negative
+        # and don't refer to a writable file descriptor here.
+        if target >= 0:
+            os.write(target, text.encode())
+    else:
+        target.write(text)
+        target.flush()

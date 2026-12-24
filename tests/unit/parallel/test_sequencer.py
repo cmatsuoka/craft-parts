@@ -62,27 +62,27 @@ def _sequencer(
 
 
 def _ancestors(prereqs):
-    anc = []
+    ancestors = []
     for pre in prereqs:
         a = set(pre)
         for j in pre:
-            a |= anc[j]
-        anc.append(a)
-    return anc
+            a |= ancestors[j]
+        ancestors.append(a)
+    return ancestors
 
 
 def _check(seq: Sequencer, actions) -> list[set[int]]:
     prereqs = seq.prerequisites
     fps = seq.footprints
     assert len(prereqs) == len(actions) == len(fps)
-    anc = _ancestors(prereqs)
+    ancestors = _ancestors(prereqs)
     for i in range(len(actions)):
         assert all(j < i for j in prereqs[i])
-        assert seq.sequencer_edges[i] <= anc[i]
+        assert seq.sequencer_edges[i] <= ancestors[i]
         for j in range(i):
             if fps[j].conflicts_with(fps[i]):
-                assert j in anc[i], f"conflict {j} -> {i} not ordered"
-    return anc
+                assert j in ancestors[i], f"conflict {j} -> {i} not ordered"
+    return ancestors
 
 
 def _index(actions, part, step, kind="RUN"):
@@ -123,8 +123,8 @@ def test_prerequisites_are_sufficient(new_dir, parts):
 def test_coarse_build_waits_for_unrelated_stage(new_dir):
     seq = _sequencer(new_dir, {"a": {}, "b": {"after": ["a"]}, "c": {}})
     actions = seq.plan(Step.PRIME)
-    anc = _check(seq, actions)
-    assert _index(actions, "a", "STAGE") in anc[_index(actions, "c", "BUILD")]
+    ancestors = _check(seq, actions)
+    assert _index(actions, "a", "STAGE") in ancestors[_index(actions, "c", "BUILD")]
 
 
 def test_overlay_steps_are_chained(new_dir, enable_overlay_feature):
@@ -136,15 +136,15 @@ def test_overlay_steps_are_chained(new_dir, enable_overlay_feature):
         base_layer_hash=LayerHash(b"base"),
     )
     actions = seq.plan(Step.PRIME)
-    anc = _check(seq, actions)
+    ancestors = _check(seq, actions)
     overlays = [
         i
         for i, a in enumerate(actions)
         if a.step == Step.OVERLAY and a.action_type.name != "SKIP"
     ]
     for earlier, later in zip(overlays, overlays[1:], strict=False):
-        assert earlier in anc[later]
-    assert overlays[-1] not in anc[_index(actions, "b", "BUILD")]
+        assert earlier in ancestors[later]
+    assert overlays[-1] not in ancestors[_index(actions, "b", "BUILD")]
 
 
 def test_project_var_owner(new_dir):
@@ -157,6 +157,6 @@ def test_project_var_owner(new_dir):
         project_vars=project_vars,
     )
     actions = seq.plan(Step.PRIME)
-    anc = _check(seq, actions)
-    assert _index(actions, "a", "BUILD") in anc[_index(actions, "b", "BUILD")]
+    ancestors = _check(seq, actions)
+    assert _index(actions, "a", "BUILD") in ancestors[_index(actions, "b", "BUILD")]
     assert seq.context.project_var_parts == {"a"}

@@ -19,3 +19,21 @@ debugging, or to experiment different configuration options::
 
 By default, parts will be read from a file called ``parts.yaml``. Run
 the tool with ``--help`` for a list of valid arguments.
+
+Parallel execution
+==================
+
+Lifecycle steps can be executed in parallel by requesting worker slots
+with the ``--slots`` argument::
+
+  $ python3 -mcraft_parts --slots 4 build
+
+Action output is still reported in plan order, and a failing action
+stops the remaining actions and terminates the run with an error. Plans
+that touch overlay mounts or project variables automatically fall back
+to serial execution, with a warning. In parallel runs, captured action
+output is only displayed when verbose output is requested.
+
+Slots can also be requested when executing actions through the
+:py:meth:`~craft_parts.lifecycle_manager.LifecycleManager.action_executor`
+method.

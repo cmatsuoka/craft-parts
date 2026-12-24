@@ -154,7 +154,7 @@ class OrderedEmitter:
 
 
 def _read(path: Path | None) -> str:
-    if path is None:
+    if path is None or not path.is_file():
         return ""
     return path.read_text(errors="replace")
 
