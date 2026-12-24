@@ -50,8 +50,9 @@ New features:
 - Lifecycle actions can now be executed in parallel with the new ``--slots``
   command-line argument and the ``slots`` keyword argument of
   ``LifecycleManager.action_executor()``. Action output is reported in plan
-  order, a failing action stops the run with an error, and plans that touch
-  overlays or project variables fall back to serial execution.
+  order, a failing action stops the run with an error, overlay-touching
+  actions run serially in the parent process, and plans that touch project
+  variables fall back to serial execution.
 
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 

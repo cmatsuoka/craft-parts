@@ -349,6 +349,65 @@ def test_slot_executor_serializes_overlay_touching_actions(
     assert result.max_concurrent == 1
 
 
+@pytest.mark.parametrize("serial_source", ["step", "footprint"])
+def test_slot_executor_partitions_overlay_actions(
+    tmp_path: Path, serial_source: str
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+        (
+            SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="overlay")
+            if serial_source == "step"
+            else SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="overlay")
+        ),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="c"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="d"),
+    ]
+    footprints = _footprints(len(actions))
+    if serial_source == "footprint":
+        footprints[2] = Footprint(reads=frozenset(), writes=frozenset({"overlay"}))
+    parent_pid = os.getpid()
+
+    def execute(action, **_kwargs):
+        if action.label == "overlay":
+            assert (tmp_path / "a.finished").exists()
+            assert (tmp_path / "b.finished").exists()
+            assert not (tmp_path / "c.started").exists()
+            assert not (tmp_path / "d.started").exists()
+            assert os.getpid() == parent_pid
+            (tmp_path / "overlay.finished").write_text("done")
+            return
+        if action.label in ("c", "d"):
+            assert (tmp_path / "overlay.finished").exists()
+        (tmp_path / f"{action.label}.started").write_text(str(os.getpid()))
+        peers = ("a", "b") if action.label in ("a", "b") else ("c", "d")
+        deadline = time.monotonic() + 5
+        while not all((tmp_path / f"{peer}.started").exists() for peer in peers):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("actions did not overlap")
+            time.sleep(0.01)
+        assert os.getpid() != parent_pid
+        (tmp_path / f"{action.label}.finished").write_text(str(os.getpid()))
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    result = SlotExecutor(
+        context,
+        actions,
+        [set() for _ in actions],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=footprints,
+    ).run()
+
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert result.max_concurrent == 2
+    assert [index for kind, index in result.events if kind == "start"] == list(
+        range(len(actions))
+    )
+    assert (tmp_path / "overlay.finished").exists()
+
+
 def test_slot_executor_serializes_rerun_actions(tmp_path: Path) -> None:
     action = SimpleNamespace(
         part_name="plain",
@@ -400,6 +459,39 @@ def test_slot_executor_serializes_project_vars_touching_plans(
         ).run()
 
     assert executed == [action]
+    assert result.max_concurrent == 1
+    assert "project variables" in caplog.text
+
+
+def test_slot_executor_serializes_whole_project_vars_plan(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+    ]
+    footprints = [
+        Footprint(reads=frozenset(), writes=frozenset()),
+        Footprint(reads=frozenset(), writes=frozenset({"project-vars"})),
+    ]
+    executed = []
+
+    def execute(action, **_kwargs):
+        executed.append((action, os.getpid()))
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    with caplog.at_level(logging.WARNING, logger="craft_parts.parallel.slot_executor"):
+        result = SlotExecutor(
+            context,
+            actions,
+            [set(), set()],
+            slots=2,
+            log_dir=tmp_path,
+            footprints=footprints,
+        ).run()
+
+    assert [action for action, _ in executed] == actions
+    assert all(pid == os.getpid() for _, pid in executed)
     assert result.max_concurrent == 1
     assert "project variables" in caplog.text
 

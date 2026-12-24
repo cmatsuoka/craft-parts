@@ -53,7 +53,7 @@ def test_coarse_build_reads_shared_stage():
 
 def test_coarse_stage_reads_every_install_dir():
     f = footprint("a", "STAGE", "RUN", CTX)
-    assert {inst("a"), inst("b"), inst("c")} <= f.reads
+    assert {inst("a"), inst("b"), inst("c"), OVERLAY} <= f.reads
     assert f.writes == {STAGE}
 
 

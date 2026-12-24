@@ -98,6 +98,14 @@ def _get_part_list(execution_context: object) -> list[Part]:
     return list(getattr(executor, "_part_list", ()))
 
 
+# Overlay work is intrinsically serial while the stack is being assembled:
+# each layer is built on top of the layers below it (whiteouts, opaque dirs,
+# copy-ups, package installs/scripts), layer order is fixed, and layer hashes
+# chain previous layers. Overlay writes are non-commutative and must be
+# serialized. Read-only access to a fully assembled stack could in principle
+# run concurrently, but the current OverlayManager, mountpoint/workdir, and
+# CRAFT_OVERLAY are shared and forked workers share the mount namespace, so
+# all overlay-touching actions stay in the parent and act as barriers.
 def _action_touches_overlay(action: object, part_list: list[Part]) -> bool:
     step_name = getattr(getattr(action, "step", None), "name", None)
     action_type_name = getattr(getattr(action, "action_type", None), "name", None)
@@ -134,11 +142,12 @@ def _action_touches_overlay(action: object, part_list: list[Part]) -> bool:
 class SlotExecutor:
     """Execute a saved action plan through forked worker processes.
 
-    Overlay-touching plans stay in the parent process because the overlay
-    manager keeps mount and layer state there, and project-variable-touching
-    plans stay in the parent because project variable updates must be visible
-    to the parent process. The execution context's private executor is
-    otherwise inherited by forked workers.
+    Overlay-touching actions stay in the parent process because the overlay
+    manager keeps mount and layer state there, and they act as barriers
+    between the parallel actions surrounding them. Plans touching project
+    variables run entirely in the parent because project variable updates
+    must be visible to later actions. The execution context's private
+    executor is otherwise inherited by forked workers.
     """
 
     def __init__(  # noqa: PLR0913
@@ -160,14 +169,15 @@ class SlotExecutor:
         if len(footprints) != len(actions):
             raise ValueError("footprints and actions must have the same length")
         part_list = _get_part_list(execution_context)
-        overlay_actions = any(
-            _action_touches_overlay(action, part_list) for action in actions
+        self._serial_actions = frozenset(
+            index
+            for index, (action, footprint) in enumerate(
+                zip(actions, footprints, strict=True)
+            )
+            if _action_touches_overlay(action, part_list)
+            or "overlay" in (footprint.reads | footprint.writes)
         )
-        overlay_actions |= any(
-            "overlay" in (footprint.reads | footprint.writes)
-            for footprint in footprints
-        )
-        project_vars_actions = any(
+        self._serialize_all = any(
             "project-vars" in (footprint.reads | footprint.writes)
             for footprint in footprints
         )
@@ -180,27 +190,29 @@ class SlotExecutor:
         self._emit = emit or self._default_emit
         self._stdout = stdout
         self._stderr = stderr
-        self._serial_reasons: list[str] = []
-        if overlay_actions:
-            self._serial_reasons.append("overlay")
-        if project_vars_actions:
-            self._serial_reasons.append("project variables")
 
     def run(self) -> RunResult:
         """Execute the plan and emit captured output in plan order."""
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._clear_stale_logs()
-        scheduler = Scheduler(self._prerequisites, self._slots, self._policy)
-        if self._serial_reasons:
+        scheduler = Scheduler(
+            self._effective_prerequisites(), self._slots, self._policy
+        )
+        if self._serialize_all:
             logger.warning(
-                "parallel execution is disabled for a plan touching %s; "
-                "executing serially",
-                " and ".join(self._serial_reasons),
+                "parallel execution is disabled for a plan touching project "
+                "variables; executing serially",
             )
             return self._run_serial()
         if "fork" not in multiprocessing.get_all_start_methods():
             logger.warning("fork is unavailable; executing the parallel plan serially")
             return self._run_serial()
+        if self._serial_actions:
+            logger.info(
+                "executing %d overlay-touching action(s) serially in the parent "
+                "process",
+                len(self._serial_actions),
+            )
 
         global _WORKER_EXECUTOR, _WORKER_ACTIONS, _WORKER_LOG_DIR  # noqa: PLW0603
         _WORKER_EXECUTOR = self._context._executor  # noqa: SLF001
@@ -214,6 +226,8 @@ class SlotExecutor:
 
             def launch(index: int) -> Future[Outcome]:
                 events.append(("start", index))
+                if index in self._serial_actions:
+                    return self._launch_serial_action(index)
                 return pool.submit(_worker_run, index)
 
             def on_done(outcome: Outcome) -> None:
@@ -225,6 +239,39 @@ class SlotExecutor:
         emitter.close()
         return RunResult(outcomes, events)
 
+    def _effective_prerequisites(self) -> list[frozenset[int]]:
+        """Make parent-only actions barriers between parallel segments."""
+        prerequisites = [set(p) for p in self._prerequisites]
+        for index in self._serial_actions:
+            prerequisites[index].update(range(index))
+            for later in range(index + 1, len(prerequisites)):
+                prerequisites[later].add(index)
+        return [frozenset(p) for p in prerequisites]
+
+    def _launch_serial_action(self, index: int) -> Future[Outcome]:
+        future: Future[Outcome] = Future()
+        future.set_result(self._execute_in_parent(index))
+        return future
+
+    def _execute_in_parent(self, index: int) -> Outcome:
+        try:
+            self._context._executor.execute(  # noqa: SLF001
+                self._actions[index],
+                stdout=self._stdout,
+                stderr=self._stderr,
+            )
+        except Exception as exc:  # noqa: BLE001 - reported like workers
+            (self._log_dir / f"{index:04d}.traceback").write_text(
+                traceback.format_exc()
+            )
+            return Outcome(
+                index,
+                ok=False,
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+        return Outcome(index, ok=True)
+
     def _clear_stale_logs(self) -> None:
         for index in range(len(self._actions)):
             for suffix in ("out", "err", "traceback"):
@@ -234,26 +281,9 @@ class SlotExecutor:
         """Run a guarded plan in the parent process."""
         outcomes: list[Outcome | None] = [None] * len(self._actions)
         events: list[tuple[str, int]] = []
-        for index, action in enumerate(self._actions):
+        for index in range(len(self._actions)):
             events.append(("start", index))
-            try:
-                self._context._executor.execute(  # noqa: SLF001
-                    action,
-                    stdout=self._stdout,
-                    stderr=self._stderr,
-                )
-            except Exception as exc:  # noqa: BLE001 - reported like workers
-                (self._log_dir / f"{index:04d}.traceback").write_text(
-                    traceback.format_exc()
-                )
-                outcome = Outcome(
-                    index,
-                    ok=False,
-                    error_type=type(exc).__name__,
-                    error_message=str(exc),
-                )
-            else:
-                outcome = Outcome(index, ok=True)
+            outcome = self._execute_in_parent(index)
             outcomes[index] = outcome
             events.append(("finish", index))
             if not outcome.ok:

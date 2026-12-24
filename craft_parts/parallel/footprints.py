@@ -226,14 +226,13 @@ def footprint(  # noqa: PLR0912, PLR0915
             writes.add(OVERLAY)
     elif step == "STAGE":
         reads.add(inst(part))
+        reads.add(OVERLAY)
         if strict:
             reads |= {stage_of(p) for p in ctx.part_names}
             writes.add(stage_of(part))
         else:
             reads |= {inst(p) for p in ctx.part_names} | {STAGE}
             writes.add(STAGE)
-        if part in ctx.has_overlay or part in ctx.organizes_to_overlay:
-            reads.add(OVERLAY)
     elif step == "PRIME":
         if strict:
             reads |= {stage_of(p) for p in ctx.part_names}

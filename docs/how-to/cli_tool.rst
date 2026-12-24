@@ -29,10 +29,12 @@ with the ``--slots`` argument::
   $ python3 -mcraft_parts --slots 4 build
 
 Action output is still reported in plan order, and a failing action
-stops the remaining actions and terminates the run with an error. Plans
-that touch overlay mounts or project variables automatically fall back
-to serial execution, with a warning. In parallel runs, captured action
-output is only displayed when verbose output is requested.
+stops the remaining actions and terminates the run with an error.
+Actions that touch overlay mounts run serially in the parent process and
+act as barriers between the parallel actions around them. Plans that
+touch project variables automatically fall back to serial execution,
+with a warning. In parallel runs, captured action output is only
+displayed when verbose output is requested.
 
 Slots can also be requested when executing actions through the
 :py:meth:`~craft_parts.lifecycle_manager.LifecycleManager.action_executor`

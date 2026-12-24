@@ -94,3 +94,30 @@ def test_parallel_lifecycle_matches_serial_and_runs_concurrently(
     assert parallel_tree == serial_tree
     assert parallel_result is not None
     assert parallel_result.max_concurrent > 1
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="parallel lifecycle execution requires fork",
+)
+def test_parallel_lifecycle_with_overlays_runs_concurrently(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_overlay_feature,
+) -> None:
+    serial_tree = _run(tmp_path / "serial", slots=1)
+
+    parallel_result = None
+    original_run = SlotExecutor.run
+
+    def capture_run(executor: SlotExecutor):
+        nonlocal parallel_result
+        parallel_result = original_run(executor)
+        return parallel_result
+
+    monkeypatch.setattr(SlotExecutor, "run", capture_run)
+    parallel_tree = _run(tmp_path / "parallel", slots=3)
+
+    assert parallel_tree == serial_tree
+    assert parallel_result is not None
+    assert parallel_result.max_concurrent > 1
