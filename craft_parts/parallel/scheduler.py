@@ -54,6 +54,7 @@ class Scheduler:
         prerequisites: Sequence[Collection[int]],
         slots: int,
         policy: str = "lowest",
+        priority: Callable[[int], int] | None = None,
     ) -> None:
         if slots < 1:
             raise ValueError("slots must be at least 1")
@@ -66,6 +67,7 @@ class Scheduler:
         self._prerequisites = [frozenset(p) for p in prerequisites]
         self._slots = slots
         self._policy = policy
+        self._priority = priority
 
     def run(
         self,
@@ -81,11 +83,22 @@ class Scheduler:
         outcomes: list[Outcome | None] = [None] * n
 
         while pending or running:
-            ready = sorted(
+            candidates = [
                 i for i in pending if i < limit and self._prerequisites[i] <= done
-            )
+            ]
+            priority = self._priority
+            if priority is None:
+                ready = sorted(candidates, reverse=self._policy == "any")
+            else:
+                ready = sorted(
+                    candidates,
+                    key=lambda i: (
+                        priority(i),
+                        -i if self._policy == "any" else i,
+                    ),
+                )
             while ready and len(running) < self._slots:
-                index = ready.pop(0) if self._policy == "lowest" else ready.pop()
+                index = ready.pop(0)
                 pending.remove(index)
                 future = launch(index)
                 running[future] = index

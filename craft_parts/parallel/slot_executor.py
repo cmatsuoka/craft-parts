@@ -25,6 +25,7 @@ import sys
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
+from enum import Enum
 from typing import TYPE_CHECKING
 
 from craft_parts.parts import has_overlay_visibility
@@ -41,7 +42,68 @@ if TYPE_CHECKING:
     from craft_parts.executor.step_handler import Stream
     from craft_parts.parts import Part
 
-__all__ = ["SlotExecutor"]
+__all__ = ["OverlayPolicy", "PrimePolicy", "SlotExecutor"]
+
+
+class OverlayPolicy(str, Enum):
+    """Scheduling policy for actions that touch the overlay.
+
+    ``CONSERVATIVE`` treats each overlay-touching action as a global barrier:
+    no overlay work starts until every earlier planned action completed. This
+    is the original behavior and the default.
+
+    ``AGGRESSIVE`` only chains overlay-touching actions in plan order, keeping
+    their normal prerequisites. A part's overlay can start once its own pull
+    finished and earlier overlay layers ran, while unrelated pulls or builds
+    are still running.
+    """
+
+    CONSERVATIVE = "conservative"
+    AGGRESSIVE = "aggressive"
+
+    def __str__(self) -> str:
+        return self.value
+
+    @classmethod
+    def parse(cls, value: OverlayPolicy | str) -> OverlayPolicy:
+        """Return the matching policy, rejecting unknown values."""
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as exc:
+            raise ValueError(f"unknown overlay policy {value!r}") from exc
+
+
+class PrimePolicy(str, Enum):
+    """Scheduling policy for actions that use the shared prime tree.
+
+    ``CONSERVATIVE`` keeps the coarse footprint prerequisites: a PRIME action
+    waits for the last STAGE action and for earlier PRIME actions. This is the
+    original behavior and the default.
+
+    ``AGGRESSIVE`` removes cross-part STAGE and PRIME prerequisites so a part
+    can be primed after its own STAGE action. PRIME actions are still chained
+    in plan order. This is experimental because PRIME reads the shared stage
+    tree and writes the shared prime tree, so overlapping it with another
+    part's STAGE or PRIME can expose a partially updated tree.
+    """
+
+    CONSERVATIVE = "conservative"
+    AGGRESSIVE = "aggressive"
+
+    def __str__(self) -> str:
+        return self.value
+
+    @classmethod
+    def parse(cls, value: PrimePolicy | str) -> PrimePolicy:
+        """Return the matching policy, rejecting unknown values."""
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as exc:
+            raise ValueError(f"unknown prime policy {value!r}") from exc
 
 
 _WORKER_EXECUTOR: Any = None
@@ -105,7 +167,7 @@ def _get_part_list(execution_context: object) -> list[Part]:
 # serialized. Read-only access to a fully assembled stack could in principle
 # run concurrently, but the current OverlayManager, mountpoint/workdir, and
 # CRAFT_OVERLAY are shared and forked workers share the mount namespace, so
-# all overlay-touching actions stay in the parent and act as barriers.
+# all overlay-touching actions stay in the parent.
 def _action_touches_overlay(action: object, part_list: list[Part]) -> bool:
     step_name = getattr(getattr(action, "step", None), "name", None)
     action_type_name = getattr(getattr(action, "action_type", None), "name", None)
@@ -143,8 +205,9 @@ class SlotExecutor:
     """Execute a saved action plan through forked worker processes.
 
     Overlay-touching actions stay in the parent process because the overlay
-    manager keeps mount and layer state there, and they act as barriers
-    between the parallel actions surrounding them. Project variables don't
+    manager keeps mount and layer state there. By default they also act as
+    barriers between the parallel actions surrounding them; the aggressive
+    overlay policy only chains them in plan order. Project variables don't
     affect scheduling. The execution context's private executor is otherwise
     inherited by forked workers.
     """
@@ -159,6 +222,8 @@ class SlotExecutor:
         log_dir: Path,
         footprints: Sequence[Any],
         policy: str = "lowest",
+        overlay_policy: OverlayPolicy | str = OverlayPolicy.CONSERVATIVE,
+        prime_policy: PrimePolicy | str = PrimePolicy.CONSERVATIVE,
         emit: Callable[[int, str, str], None] | None = None,
         on_dispatch: Callable[[int, int], None] | None = None,
         stdout: Stream = None,
@@ -182,6 +247,8 @@ class SlotExecutor:
         self._prerequisites = list(prerequisites)
         self._slots = slots
         self._policy = policy
+        self._overlay_policy = OverlayPolicy.parse(overlay_policy)
+        self._prime_policy = PrimePolicy.parse(prime_policy)
         self._log_dir = log_dir
         self._emit = emit or self._default_emit
         self._on_dispatch = on_dispatch
@@ -193,7 +260,10 @@ class SlotExecutor:
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._clear_stale_logs()
         scheduler = Scheduler(
-            self._effective_prerequisites(), self._slots, self._policy
+            self._effective_prerequisites(),
+            self._slots,
+            self._policy,
+            priority=self._scheduler_priority(),
         )
         if "fork" not in multiprocessing.get_all_start_methods():
             logger.warning("fork is unavailable; executing the parallel plan serially")
@@ -247,13 +317,61 @@ class SlotExecutor:
         return RunResult(outcomes, events)
 
     def _effective_prerequisites(self) -> list[frozenset[int]]:
-        """Make parent-only actions barriers between parallel segments."""
+        """Apply the overlay and prime scheduling policies to prerequisites."""
         prerequisites = [set(p) for p in self._prerequisites]
-        for index in self._serial_actions:
-            prerequisites[index].update(range(index))
-            for later in range(index + 1, len(prerequisites)):
-                prerequisites[later].add(index)
+        if self._prime_policy is PrimePolicy.AGGRESSIVE:
+            self._apply_aggressive_prime_policy(prerequisites)
+        if self._overlay_policy is OverlayPolicy.CONSERVATIVE:
+            for index in self._serial_actions:
+                prerequisites[index].update(range(index))
+                for later in range(index + 1, len(prerequisites)):
+                    prerequisites[later].add(index)
+            return [frozenset(p) for p in prerequisites]
+
+        previous: int | None = None
+        for index in sorted(self._serial_actions):
+            if previous is not None:
+                prerequisites[index].add(previous)
+            previous = index
         return [frozenset(p) for p in prerequisites]
+
+    def _apply_aggressive_prime_policy(self, prerequisites: list[set[int]]) -> None:
+        """Let each PRIME depend on its own STAGE and chain PRIME actions."""
+        prime_indices = [
+            index
+            for index, action in enumerate(self._actions)
+            if getattr(getattr(action, "step", None), "name", None) == "PRIME"
+        ]
+        for index in prime_indices:
+            part_name = getattr(self._actions[index], "part_name", None)
+            prerequisites[index] = {
+                prereq
+                for prereq in prerequisites[index]
+                if not (
+                    prereq < len(self._actions)
+                    and getattr(
+                        getattr(self._actions[prereq], "step", None), "name", None
+                    )
+                    in {"STAGE", "PRIME"}
+                    and getattr(self._actions[prereq], "part_name", None) != part_name
+                )
+            }
+
+        previous: int | None = None
+        for index in prime_indices:
+            if previous is not None:
+                prerequisites[index].add(previous)
+            previous = index
+
+    def _scheduler_priority(self) -> Callable[[int], int] | None:
+        if self._prime_policy is not PrimePolicy.AGGRESSIVE:
+            return None
+        return lambda index: (
+            0
+            if getattr(getattr(self._actions[index], "step", None), "name", None)
+            == "PRIME"
+            else 1
+        )
 
     def _launch_serial_action(self, index: int) -> Future[Outcome]:
         future: Future[Outcome] = Future()

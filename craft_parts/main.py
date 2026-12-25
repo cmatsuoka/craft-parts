@@ -35,7 +35,7 @@ from xdg import BaseDirectory
 
 import craft_parts
 import craft_parts.errors
-from craft_parts import ActionType, Step
+from craft_parts import ActionType, OverlayPolicy, Step
 
 
 def main() -> None:
@@ -149,7 +149,11 @@ def _do_step(lcm: craft_parts.LifecycleManager, options: argparse.Namespace) -> 
             print("No actions to execute.")
         sys.exit()
 
-    with lcm.action_executor(slots=options.slots) as ctx:
+    with lcm.action_executor(
+        slots=options.slots,
+        overlay_policy=options.parallel_policy,
+        prime_policy=options.parallel_policy,
+    ) as ctx:
         to_execute = [
             action
             for action in actions
@@ -348,6 +352,15 @@ def _parse_arguments() -> argparse.Namespace:
         default=1,
         metavar="N",
         help="Use N process slots for lifecycle execution. Default is 1.",
+    )
+    parser.add_argument(
+        "--parallel-policy",
+        choices=[policy.value for policy in OverlayPolicy],
+        default=OverlayPolicy.CONSERVATIVE.value,
+        help=(
+            "Scheduling policy for overlay and prime actions when using multiple "
+            "slots. Default is conservative."
+        ),
     )
     parser.add_argument(
         "--version",

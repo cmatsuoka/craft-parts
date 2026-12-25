@@ -407,6 +407,248 @@ def test_slot_executor_partitions_overlay_actions(
     assert (tmp_path / "overlay.finished").exists()
 
 
+@pytest.mark.parametrize(
+    ("overlay_policy", "expected"),
+    [
+        ("conservative", [set(), set(), {0, 1}, {0, 1, 2}]),
+        ("aggressive", [set(), set(), {0}, {1, 2}]),
+    ],
+)
+def test_slot_executor_overlay_policy_prerequisites(
+    tmp_path: Path, overlay_policy: str, expected: list[set[int]]
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="PULL"), label="pull-a"),
+        SimpleNamespace(step=SimpleNamespace(name="PULL"), label="pull-b"),
+        SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="overlay-a"),
+        SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="overlay-b"),
+    ]
+    footprints = [
+        Footprint(reads=frozenset(), writes=frozenset({"src:a"})),
+        Footprint(reads=frozenset(), writes=frozenset({"src:b"})),
+        Footprint(reads=frozenset({"src:a"}), writes=frozenset({"overlay"})),
+        Footprint(reads=frozenset({"src:b"}), writes=frozenset({"overlay"})),
+    ]
+    executor = SlotExecutor(
+        SimpleNamespace(_executor=SimpleNamespace(execute=lambda _a, **_k: None)),
+        actions,
+        [set(), set(), {0}, {1}],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=footprints,
+        overlay_policy=overlay_policy,
+    )
+
+    assert executor._effective_prerequisites() == [
+        frozenset(items) for items in expected
+    ]
+
+
+def test_slot_executor_rejects_unknown_overlay_policy(tmp_path: Path) -> None:
+    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
+
+    with pytest.raises(ValueError, match="unknown overlay policy"):
+        SlotExecutor(
+            SimpleNamespace(_executor=SimpleNamespace()),
+            [action],
+            [set()],
+            slots=2,
+            log_dir=tmp_path,
+            footprints=_footprints(1),
+            overlay_policy="reckless",
+        )
+
+
+@pytest.mark.parametrize(
+    ("prime_policy", "expected"),
+    [
+        ("conservative", [{}, {}, {0, 1}, {2}, {2, 3}, {3, 4}]),
+        ("aggressive", [{}, {}, {0, 1}, {2}, {2}, {3, 4}]),
+    ],
+)
+def test_slot_executor_prime_policy_prerequisites(
+    tmp_path: Path, prime_policy: str, expected: list[set[int]]
+) -> None:
+    actions = [
+        SimpleNamespace(part_name="a", step=SimpleNamespace(name="PULL")),
+        SimpleNamespace(part_name="b", step=SimpleNamespace(name="PULL")),
+        SimpleNamespace(part_name="a", step=SimpleNamespace(name="STAGE")),
+        SimpleNamespace(part_name="b", step=SimpleNamespace(name="STAGE")),
+        SimpleNamespace(part_name="a", step=SimpleNamespace(name="PRIME")),
+        SimpleNamespace(part_name="b", step=SimpleNamespace(name="PRIME")),
+    ]
+    executor = SlotExecutor(
+        SimpleNamespace(_executor=SimpleNamespace(execute=lambda _a, **_k: None)),
+        actions,
+        [set(), set(), {0, 1}, {2}, {2, 3}, {3, 4}],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(len(actions)),
+        prime_policy=prime_policy,
+    )
+
+    assert executor._effective_prerequisites() == [
+        frozenset(items) for items in expected
+    ]
+
+
+def test_slot_executor_rejects_unknown_prime_policy(tmp_path: Path) -> None:
+    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
+
+    with pytest.raises(ValueError, match="unknown prime policy"):
+        SlotExecutor(
+            SimpleNamespace(_executor=SimpleNamespace()),
+            [action],
+            [set()],
+            slots=2,
+            log_dir=tmp_path,
+            footprints=_footprints(1),
+            prime_policy="reckless",
+        )
+
+
+def test_slot_executor_aggressive_prime_policy_primes_after_own_stage(
+    tmp_path: Path,
+) -> None:
+    actions = [
+        SimpleNamespace(
+            part_name="a", step=SimpleNamespace(name="PULL"), label="pull-a"
+        ),
+        SimpleNamespace(
+            part_name="b", step=SimpleNamespace(name="PULL"), label="pull-b"
+        ),
+        SimpleNamespace(
+            part_name="a", step=SimpleNamespace(name="STAGE"), label="stage-a"
+        ),
+        SimpleNamespace(
+            part_name="b", step=SimpleNamespace(name="STAGE"), label="stage-b"
+        ),
+        SimpleNamespace(
+            part_name="a", step=SimpleNamespace(name="PRIME"), label="prime-a"
+        ),
+        SimpleNamespace(
+            part_name="b", step=SimpleNamespace(name="PRIME"), label="prime-b"
+        ),
+    ]
+    footprints = [
+        Footprint(reads=frozenset(), writes=frozenset({"src:a"})),
+        Footprint(reads=frozenset(), writes=frozenset({"src:b"})),
+        Footprint(reads=frozenset({"overlay"}), writes=frozenset({"stage"})),
+        Footprint(reads=frozenset({"overlay"}), writes=frozenset({"stage"})),
+        Footprint(reads=frozenset({"stage", "prime"}), writes=frozenset({"prime"})),
+        Footprint(reads=frozenset({"stage", "prime"}), writes=frozenset({"prime"})),
+    ]
+    parent_pid = os.getpid()
+    dispatched: list[tuple[int, int | None]] = []
+
+    def wait_for(path: Path) -> None:
+        deadline = time.monotonic() + 5
+        while not path.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"timed out waiting for {path.name}")
+            time.sleep(0.01)
+
+    def execute(action, **_kwargs):
+        if action.label == "stage-a":
+            assert os.getpid() == parent_pid
+            (tmp_path / "stage-a.done").write_text("done")
+        elif action.label == "stage-b":
+            assert os.getpid() == parent_pid
+            assert (tmp_path / "stage-a.done").exists()
+            wait_for(tmp_path / "prime-a.started")
+            (tmp_path / "stage-b.done").write_text("done")
+        elif action.label == "prime-a":
+            assert os.getpid() != parent_pid
+            assert (tmp_path / "stage-a.done").exists()
+            (tmp_path / "prime-a.started").write_text("started")
+            wait_for(tmp_path / "stage-b.done")
+            (tmp_path / "prime-a.done").write_text("done")
+        elif action.label == "prime-b":
+            assert os.getpid() != parent_pid
+            assert (tmp_path / "stage-b.done").exists()
+            assert (tmp_path / "prime-a.done").exists()
+            (tmp_path / "prime-b.done").write_text("done")
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), set(), {0, 1}, {2}, {2, 3}, {3, 4}],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=footprints,
+        overlay_policy="aggressive",
+        prime_policy="aggressive",
+        on_dispatch=lambda index, slot: dispatched.append((index, slot)),
+    ).run()
+
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert (tmp_path / "prime-b.done").exists()
+    assert sorted(index for index, _slot in dispatched) == list(range(len(actions)))
+    assert all(slot is not None and 0 <= slot < 2 for _index, slot in dispatched)
+
+
+def test_slot_executor_aggressive_overlay_policy_overlaps_with_pull(
+    tmp_path: Path,
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="PULL"), label="pull-a"),
+        SimpleNamespace(step=SimpleNamespace(name="PULL"), label="pull-b"),
+        SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="overlay-a"),
+        SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="overlay-b"),
+    ]
+    footprints = [
+        Footprint(reads=frozenset(), writes=frozenset({"src:a"})),
+        Footprint(reads=frozenset(), writes=frozenset({"src:b"})),
+        Footprint(reads=frozenset({"src:a"}), writes=frozenset({"overlay"})),
+        Footprint(reads=frozenset({"src:b"}), writes=frozenset({"overlay"})),
+    ]
+    parent_pid = os.getpid()
+    dispatched: list[tuple[int, int | None]] = []
+
+    def wait_for(path: Path) -> None:
+        deadline = time.monotonic() + 5
+        while not path.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"timed out waiting for {path.name}")
+            time.sleep(0.01)
+
+    def execute(action, **_kwargs):
+        if action.label == "pull-b":
+            (tmp_path / "pull-b.started").write_text("started")
+            wait_for(tmp_path / "overlay-a.started")
+            (tmp_path / "pull-b.done").write_text("done")
+        elif action.label == "overlay-a":
+            assert os.getpid() == parent_pid
+            wait_for(tmp_path / "pull-b.started")
+            assert not (tmp_path / "pull-b.done").exists()
+            (tmp_path / "overlay-a.started").write_text("started")
+        elif action.label == "overlay-b":
+            assert os.getpid() == parent_pid
+            assert (tmp_path / "overlay-a.started").exists()
+            assert (tmp_path / "pull-b.done").exists()
+            (tmp_path / "overlay-b.done").write_text("done")
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), set(), {0}, {1}],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=footprints,
+        overlay_policy="aggressive",
+        on_dispatch=lambda index, slot: dispatched.append((index, slot)),
+    ).run()
+
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert (tmp_path / "overlay-b.done").exists()
+    assert sorted(index for index, _slot in dispatched) == [0, 1, 2, 3]
+    assert all(slot is not None and 0 <= slot < 2 for _index, slot in dispatched)
+    slots = dict(dispatched)
+    assert slots[1] != slots[2]
+
+
 def test_slot_executor_serializes_rerun_actions(tmp_path: Path) -> None:
     action = SimpleNamespace(
         part_name="plain",

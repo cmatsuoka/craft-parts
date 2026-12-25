@@ -32,6 +32,7 @@ from craft_parts.features import Features
 from craft_parts.filesystem_mounts import FilesystemMounts, validate_filesystem_mounts
 from craft_parts.infos import ProjectInfo, ProjectVarInfo
 from craft_parts.overlays import LayerHash
+from craft_parts.parallel import OverlayPolicy, PrimePolicy
 from craft_parts.parts import Part, part_by_name
 from craft_parts.state_manager import states
 from craft_parts.steps import Step
@@ -305,11 +306,30 @@ class LifecycleManager:
         """Reload the ephemeral state from disk."""
         self._sequencer.reload_state()
 
-    def action_executor(self, *, slots: int = 1) -> executor.ExecutionContext:
+    def action_executor(
+        self,
+        *,
+        slots: int = 1,
+        overlay_policy: OverlayPolicy | str = OverlayPolicy.CONSERVATIVE,
+        prime_policy: PrimePolicy | str = PrimePolicy.CONSERVATIVE,
+    ) -> executor.ExecutionContext:
         """Return a context manager for action execution.
 
         ``slots=1`` preserves the existing serial execution path. Higher
         values opt into the experimental process-based executor.
+
+        :param slots: The number of worker slots to use. Defaults to 1.
+        :param overlay_policy: How overlay-touching actions are ordered.
+            ``"conservative"`` (the default) makes each one a global barrier.
+            ``"aggressive"`` only chains them in plan order, allowing a part's
+            overlay to start after its own pull and earlier overlay layers
+            without waiting for unrelated pulls or builds. Only meaningful when
+            ``slots`` is greater than 1.
+        :param prime_policy: How PRIME actions are ordered. ``"conservative"``
+            (the default) keeps the coarse shared-tree prerequisites.
+            ``"aggressive"`` lets each part prime right after its own STAGE
+            action, while still chaining PRIME actions in plan order. Only
+            meaningful when ``slots`` is greater than 1.
         """
         if slots < 1:
             raise ValueError("slots must be at least 1")
@@ -319,6 +339,8 @@ class LifecycleManager:
             actions=self._last_plan,
             prerequisites=self._sequencer.prerequisites,
             footprints=self._sequencer.footprints,
+            overlay_policy=overlay_policy,
+            prime_policy=prime_policy,
         )
 
     def get_pull_assets(self, *, part_name: str) -> dict[str, Any] | None:

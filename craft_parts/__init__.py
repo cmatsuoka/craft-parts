@@ -24,6 +24,7 @@ from .executor import expand_environment
 from .features import Features
 from .infos import PartInfo, ProjectInfo, ProjectVar, ProjectVarInfo, StepInfo
 from .lifecycle_manager import LifecycleManager
+from .parallel import OverlayPolicy, PrimePolicy
 from .parts import (
     Part,
     part_has_chisel_as_build_snap,
@@ -59,6 +60,8 @@ __all__ = [
     "ProjectVarInfo",
     "StepInfo",
     "LifecycleManager",
+    "OverlayPolicy",
+    "PrimePolicy",
     "Part",
     "Step",
     "plugins",

@@ -30,11 +30,25 @@ with the ``--slots`` argument::
 
 Action output is still reported in plan order, and a failing action
 stops the remaining actions and terminates the run with an error.
-Actions that touch overlay mounts run serially in the parent process and
-act as barriers between the parallel actions around them. In parallel
-runs, captured action output is only displayed when verbose output is
-requested.
+Actions that touch overlay mounts run serially in the parent process.
+By default they act as barriers between the parallel actions around them:
+no overlay action starts until every earlier planned action completed.
+Request the aggressive policy with ``--parallel-policy aggressive`` to
+enable it for both overlay and prime scheduling. In aggressive mode,
+overlay-touching actions are only serialized in plan order, so a part's
+overlay can start after its own pull and the earlier overlay layers ran,
+without waiting for unrelated pulls or builds. Prime actions can also
+start after their own stage instead of waiting for every stage, while
+PRIME actions remain chained in plan order. This is experimental; prime
+still reads the shared stage tree and writes the shared prime tree, and
+if a parallel pull fails, an overlay already running in the parent process
+is allowed to finish. In parallel runs, each dispatched action occupies an
+execution slot and is labeled with it, including overlay-touching actions
+executed by the orchestrating process. Captured action output is only
+displayed when verbose output is requested.
 
-Slots can also be requested when executing actions through the
+Slots and the parallel policy can also be requested when executing actions
+through the
 :py:meth:`~craft_parts.lifecycle_manager.LifecycleManager.action_executor`
-method.
+method. The overlay and prime policies can be set separately with its
+``overlay_policy`` and ``prime_policy`` keyword arguments.

@@ -58,15 +58,26 @@ def _tree(path: Path) -> dict[str, tuple[str, bytes | str | None]]:
     return result
 
 
-def _run(work_dir: Path, *, slots: int) -> dict[str, tuple[str, bytes | str | None]]:
+def _run(
+    work_dir: Path,
+    *,
+    slots: int,
+    overlay_policy: str = "conservative",
+    prime_policy: str = "conservative",
+    target_step: Step = Step.BUILD,
+) -> dict[str, tuple[str, bytes | str | None]]:
     lifecycle = craft_parts.LifecycleManager(
         PARTS,
         application_name="parallel_slots",
         cache_dir=work_dir / "cache",
         work_dir=work_dir,
     )
-    actions = lifecycle.plan(Step.BUILD)
-    with lifecycle.action_executor(slots=slots) as context:
+    actions = lifecycle.plan(target_step)
+    with lifecycle.action_executor(
+        slots=slots,
+        overlay_policy=overlay_policy,
+        prime_policy=prime_policy,
+    ) as context:
         context.execute(actions)
     return _tree(work_dir)
 
@@ -100,10 +111,12 @@ def test_parallel_lifecycle_matches_serial_and_runs_concurrently(
     "fork" not in multiprocessing.get_all_start_methods(),
     reason="parallel lifecycle execution requires fork",
 )
+@pytest.mark.parametrize("overlay_policy", ["conservative", "aggressive"])
 def test_parallel_lifecycle_with_overlays_runs_concurrently(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     enable_overlay_feature,
+    overlay_policy: str,
 ) -> None:
     serial_tree = _run(tmp_path / "serial", slots=1)
 
@@ -116,7 +129,40 @@ def test_parallel_lifecycle_with_overlays_runs_concurrently(
         return parallel_result
 
     monkeypatch.setattr(SlotExecutor, "run", capture_run)
-    parallel_tree = _run(tmp_path / "parallel", slots=3)
+    parallel_tree = _run(tmp_path / "parallel", slots=3, overlay_policy=overlay_policy)
+
+    assert parallel_tree == serial_tree
+    assert parallel_result is not None
+    assert parallel_result.max_concurrent > 1
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="parallel lifecycle execution requires fork",
+)
+def test_parallel_lifecycle_with_aggressive_prime_policy_matches_serial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_overlay_feature,
+) -> None:
+    serial_tree = _run(tmp_path / "serial", slots=1, target_step=Step.PRIME)
+
+    parallel_result = None
+    original_run = SlotExecutor.run
+
+    def capture_run(executor: SlotExecutor):
+        nonlocal parallel_result
+        parallel_result = original_run(executor)
+        return parallel_result
+
+    monkeypatch.setattr(SlotExecutor, "run", capture_run)
+    parallel_tree = _run(
+        tmp_path / "parallel",
+        slots=3,
+        overlay_policy="aggressive",
+        prime_policy="aggressive",
+        target_step=Step.PRIME,
+    )
 
     assert parallel_tree == serial_tree
     assert parallel_result is not None

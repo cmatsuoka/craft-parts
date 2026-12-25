@@ -169,6 +169,55 @@ def test_parallel_execution_accepts_ordered_plan_subset(
     assert captured["footprints"] == [footprints[0], footprints[2]]
 
 
+def test_parallel_execution_forwards_policies_to_slot_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = [_plain_action("a")]
+    captured: dict[str, Any] = {}
+
+    class StubSlotExecutor:
+        def __init__(self, _context, actions, prerequisites, **kwargs):
+            captured["overlay_policy"] = kwargs["overlay_policy"]
+            captured["prime_policy"] = kwargs["prime_policy"]
+
+        def run(self):
+            return RunResult([Outcome(0, ok=True)], [])
+
+    monkeypatch.setattr("craft_parts.executor.executor.SlotExecutor", StubSlotExecutor)
+    context = ExecutionContext(
+        executor=_default_executor(tmp_path),
+        slots=2,
+        actions=plan,
+        prerequisites=[frozenset()],
+        footprints=[SimpleNamespace(reads=frozenset(), writes=frozenset())],
+        overlay_policy="aggressive",
+        prime_policy="aggressive",
+    )
+
+    context.execute(plan)
+
+    assert captured["overlay_policy"] == "aggressive"
+    assert captured["prime_policy"] == "aggressive"
+
+
+def test_execution_context_rejects_unknown_overlay_policy(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown overlay policy"):
+        ExecutionContext(
+            executor=_default_executor(tmp_path),
+            slots=2,
+            overlay_policy="reckless",
+        )
+
+
+def test_execution_context_rejects_unknown_prime_policy(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown prime policy"):
+        ExecutionContext(
+            executor=_default_executor(tmp_path),
+            slots=2,
+            prime_policy="reckless",
+        )
+
+
 def test_parallel_execution_raises_on_action_failure(tmp_path: Path) -> None:
     actions = [_plain_action("foo")]
 
@@ -260,7 +309,20 @@ def test_cli_parses_slots(monkeypatch) -> None:
     options = main._parse_arguments()
 
     assert options.slots == 3
+    assert options.parallel_policy == "conservative"
     assert options.command == "build"
+
+
+def test_cli_parses_parallel_policy(monkeypatch) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["craft-parts", "--slots", "3", "--parallel-policy", "aggressive", "build"],
+    )
+
+    options = main._parse_arguments()
+
+    assert options.parallel_policy == "aggressive"
 
 
 @pytest.mark.parametrize(

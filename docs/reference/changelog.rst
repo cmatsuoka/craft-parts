@@ -51,9 +51,14 @@ New features:
   command-line argument and the ``slots`` keyword argument of
   ``LifecycleManager.action_executor()``. Action output is reported in plan
   order, a failing action stops the run with an error, and overlay-touching
-  actions run serially in the parent process as barriers. When multiple
+  actions run serially in the parent process. By default they act as global
+  barriers; the new ``OverlayPolicy`` and ``PrimePolicy`` controls, exposed
+  as separate ``overlay_policy`` and ``prime_policy`` keyword arguments and
+  the general ``--parallel-policy`` CLI argument, allow an aggressive mode
+  that only chains overlay-touching actions in plan order and lets each part
+  prime after its own stage while still chaining PRIME actions. When multiple
   slots are used, each action is announced as it's dispatched, labeled with
-  the slot that runs it.
+  the execution slot it occupies.
 
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 

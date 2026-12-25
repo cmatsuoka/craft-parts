@@ -32,6 +32,7 @@ from craft_parts.actions import Action, ActionType
 from craft_parts.infos import PartInfo, ProjectInfo, StepInfo
 from craft_parts.overlays import LayerHash, OverlayManager
 from craft_parts.packages import chisel
+from craft_parts.parallel import OverlayPolicy, PrimePolicy
 from craft_parts.parallel.slot_executor import SlotExecutor
 from craft_parts.parts import Part, sort_parts
 from craft_parts.steps import Step
@@ -433,6 +434,8 @@ class ExecutionContext:
         actions: list[Action] | None = None,
         prerequisites: list[frozenset[int]] | None = None,
         footprints: Sequence[object] | None = None,
+        overlay_policy: OverlayPolicy | str = OverlayPolicy.CONSERVATIVE,
+        prime_policy: PrimePolicy | str = PrimePolicy.CONSERVATIVE,
     ) -> None:
         if slots < 1:
             raise ValueError("slots must be at least 1")
@@ -446,6 +449,8 @@ class ExecutionContext:
         self._actions = actions
         self._prerequisites = prerequisites or []
         self._footprints = footprints or []
+        self._overlay_policy = OverlayPolicy.parse(overlay_policy)
+        self._prime_policy = PrimePolicy.parse(prime_policy)
 
     def __enter__(self) -> Self:
         self._executor.prologue()
@@ -508,6 +513,8 @@ class ExecutionContext:
             slots=self._slots,
             log_dir=log_dir,
             footprints=[self._footprints[i] for i in indices],
+            overlay_policy=self._overlay_policy,
+            prime_policy=self._prime_policy,
             emit=_stream_emitter(stdout, stderr),
             on_dispatch=on_dispatch,
             stdout=stdout,
