@@ -215,6 +215,45 @@ def test_slots_must_be_positive(tmp_path: Path) -> None:
         ExecutionContext(executor=executor, slots=0)
 
 
+def test_parallel_execution_forwards_on_dispatch_to_slot_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = [_plain_action("a"), _plain_action("b")]
+    captured: dict[str, Any] = {}
+
+    class StubSlotExecutor:
+        def __init__(self, _context, actions, prerequisites, **kwargs):
+            captured["on_dispatch"] = kwargs["on_dispatch"]
+
+        def run(self):
+            on_dispatch = captured["on_dispatch"]
+            on_dispatch(0, 0)
+            on_dispatch(1, 1)
+            return RunResult([Outcome(i, ok=True) for i in range(len(plan))], [])
+
+    monkeypatch.setattr("craft_parts.executor.executor.SlotExecutor", StubSlotExecutor)
+    context = _context(tmp_path, plan)
+    dispatched: list[tuple[int, int | None]] = []
+
+    context.execute(
+        plan, on_dispatch=lambda index, slot: dispatched.append((index, slot))
+    )
+
+    assert dispatched == [(0, 0), (1, 1)]
+
+
+def test_serial_execution_reports_no_slot(tmp_path: Path) -> None:
+    plan = [_plain_action("a"), _plain_action("b")]
+    context = _context(tmp_path, plan, slots=1)
+    dispatched: list[tuple[int, int | None]] = []
+
+    context.execute(
+        plan, on_dispatch=lambda index, slot: dispatched.append((index, slot))
+    )
+
+    assert dispatched == [(0, None), (1, None)]
+
+
 def test_cli_parses_slots(monkeypatch) -> None:
     monkeypatch.setattr(sys, "argv", ["craft-parts", "--slots", "3", "build"])
 

@@ -496,6 +496,93 @@ def test_slot_executor_serializes_whole_project_vars_plan(
     assert "project variables" in caplog.text
 
 
+def test_slot_executor_notifies_on_dispatch(tmp_path: Path) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+    ]
+    dispatched: list[tuple[int, int | None]] = []
+
+    context = SimpleNamespace(
+        _executor=SimpleNamespace(execute=lambda _action, **_kwargs: None)
+    )
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(len(actions)),
+        on_dispatch=lambda index, slot: dispatched.append((index, slot)),
+    ).run()
+
+    assert dispatched == [(0, 0), (1, 1)]
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+
+
+def test_slot_executor_reuses_slots_and_reports_serial_actions(
+    tmp_path: Path,
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="c"),
+    ]
+    dispatched: list[tuple[int, int | None]] = []
+
+    context = SimpleNamespace(
+        _executor=SimpleNamespace(execute=lambda _action, **_kwargs: None)
+    )
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), {0}, set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=[
+            Footprint(reads=frozenset(), writes=frozenset()),
+            Footprint(reads=frozenset(), writes=frozenset({"overlay"})),
+            Footprint(reads=frozenset(), writes=frozenset()),
+        ],
+        on_dispatch=lambda index, slot: dispatched.append((index, slot)),
+    ).run()
+
+    # Action 1 touches the overlay and runs in the parent without a slot;
+    # action 2 is released afterwards and reuses the slot freed by action 0.
+    assert dispatched == [(0, 0), (1, None), (2, 0)]
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+
+
+def test_slot_executor_serial_fallback_notifies_on_dispatch(
+    monkeypatch, tmp_path: Path
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+    ]
+    dispatched: list[tuple[int, int | None]] = []
+    executed = []
+
+    def execute(value, **_kwargs):
+        executed.append(value)
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    monkeypatch.setattr("multiprocessing.get_all_start_methods", lambda: ["spawn"])
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), set()],
+        slots=2,
+        log_dir=tmp_path,
+        footprints=_footprints(len(actions)),
+        on_dispatch=lambda index, slot: dispatched.append((index, slot)),
+    ).run()
+
+    assert dispatched == [(0, None), (1, None)]
+    assert executed == actions
+    assert result.max_concurrent == 1
+
+
 def test_slot_executor_falls_back_without_fork(monkeypatch, tmp_path: Path) -> None:
     action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
     executed = []

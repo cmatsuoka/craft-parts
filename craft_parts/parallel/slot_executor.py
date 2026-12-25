@@ -161,6 +161,7 @@ class SlotExecutor:
         footprints: Sequence[Any],
         policy: str = "lowest",
         emit: Callable[[int, str, str], None] | None = None,
+        on_dispatch: Callable[[int, int | None], None] | None = None,
         stdout: Stream = None,
         stderr: Stream = None,
     ) -> None:
@@ -188,6 +189,7 @@ class SlotExecutor:
         self._policy = policy
         self._log_dir = log_dir
         self._emit = emit or self._default_emit
+        self._on_dispatch = on_dispatch
         self._stdout = stdout
         self._stderr = stderr
 
@@ -221,17 +223,34 @@ class SlotExecutor:
 
         events: list[tuple[str, int]] = []
         emitter = OrderedEmitter(len(self._actions), self._emit)
+        # ProcessPoolExecutor doesn't expose which worker process runs a task,
+        # so slots are tracked as orchestrator-level lanes: the lowest free
+        # lane is assigned at dispatch and released at completion.
+        busy_slots: set[int] = set()
+        action_slot: dict[int, int] = {}
         context = multiprocessing.get_context("fork")
         with ProcessPoolExecutor(max_workers=self._slots, mp_context=context) as pool:
 
             def launch(index: int) -> Future[Outcome]:
                 events.append(("start", index))
                 if index in self._serial_actions:
+                    self._notify_dispatch(index, None)
                     return self._launch_serial_action(index)
+                slot = next(
+                    candidate
+                    for candidate in range(self._slots)
+                    if candidate not in busy_slots
+                )
+                busy_slots.add(slot)
+                action_slot[index] = slot
+                self._notify_dispatch(index, slot)
                 return pool.submit(_worker_run, index)
 
             def on_done(outcome: Outcome) -> None:
                 events.append(("finish", outcome.index))
+                slot = action_slot.pop(outcome.index, None)
+                if slot is not None:
+                    busy_slots.discard(slot)
                 emitter.add(outcome)
 
             outcomes = scheduler.run(launch, on_done)
@@ -283,12 +302,22 @@ class SlotExecutor:
         events: list[tuple[str, int]] = []
         for index in range(len(self._actions)):
             events.append(("start", index))
+            self._notify_dispatch(index, None)
             outcome = self._execute_in_parent(index)
             outcomes[index] = outcome
             events.append(("finish", index))
             if not outcome.ok:
                 break
         return RunResult(outcomes, events)
+
+    def _notify_dispatch(self, index: int, slot: int | None) -> None:
+        """Report that an action is about to be dispatched or executed.
+
+        :param slot: The slot assigned to the action, or ``None`` if the
+           action runs in the parent process instead of a worker slot.
+        """
+        if self._on_dispatch is not None:
+            self._on_dispatch(index, slot)
 
     def _default_emit(
         self,

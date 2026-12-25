@@ -460,11 +460,17 @@ class ExecutionContext:
         *,
         stdout: Stream = None,
         stderr: Stream = None,
+        on_dispatch: Callable[[int, int | None], None] | None = None,
     ) -> None:
         """Execute the specified action or list of actions.
 
         :param actions: An :class:`Action` object or list of :class:`Action`
            objects specifying steps to execute.
+        :param on_dispatch: Called with the position of each action in
+           ``actions`` and the slot number assigned to it, or ``None`` when
+           the action runs in the calling process, when the action is about
+           to be dispatched for execution, allowing callers to report
+           progress in real time.
 
         :raises ParallelActionError: If an action fails.
         :raises ParallelExecutionError: If the action list doesn't match the
@@ -472,6 +478,10 @@ class ExecutionContext:
         :raises InvalidActionException: If the action parameters are invalid.
         """
         if self._slots <= 1 or isinstance(actions, Action):
+            if on_dispatch is not None:
+                count = len(actions) if isinstance(actions, list) else 1
+                for index in range(count):
+                    on_dispatch(index, None)
             self._executor.execute(actions, stdout=stdout, stderr=stderr)
             return
 
@@ -497,6 +507,7 @@ class ExecutionContext:
             log_dir=log_dir,
             footprints=[self._footprints[i] for i in indices],
             emit=_stream_emitter(stdout, stderr),
+            on_dispatch=on_dispatch,
             stdout=stdout,
             stderr=stderr,
         ).run()

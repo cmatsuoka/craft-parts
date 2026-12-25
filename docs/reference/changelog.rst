@@ -52,7 +52,9 @@ New features:
   ``LifecycleManager.action_executor()``. Action output is reported in plan
   order, a failing action stops the run with an error, overlay-touching
   actions run serially in the parent process, and plans that touch project
-  variables fall back to serial execution.
+  variables fall back to serial execution. When multiple slots are used,
+  each action is announced as it's dispatched, labeled with the slot that
+  runs it.
 
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 

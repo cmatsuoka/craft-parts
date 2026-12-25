@@ -156,9 +156,17 @@ def _do_step(lcm: craft_parts.LifecycleManager, options: argparse.Namespace) -> 
             if options.show_skipped or action.action_type != ActionType.SKIP
         ]
         if options.slots > 1:
-            for action in to_execute:
-                print(f"Execute: {_action_message(action)}")
-            ctx.execute(to_execute, stdout=output_stream, stderr=output_stream)
+
+            def report_dispatch(index: int, slot: int | None) -> None:
+                label = "" if slot is None else f"<slot {slot}>"
+                print(f"Execute{label}: {_action_message(to_execute[index])}")
+
+            ctx.execute(
+                to_execute,
+                stdout=output_stream,
+                stderr=output_stream,
+                on_dispatch=report_dispatch,
+            )
         else:
             for action in to_execute:
                 print(f"Execute: {_action_message(action)}")
