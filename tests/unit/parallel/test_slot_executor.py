@@ -516,9 +516,9 @@ def test_slot_executor_reuses_slots_and_reports_serial_actions(
         on_dispatch=lambda index, slot: dispatched.append((index, slot)),
     ).run()
 
-    # Action 1 touches the overlay and runs in the parent without a slot;
-    # action 2 is released afterwards and reuses the slot freed by action 0.
-    assert dispatched == [(0, 0), (1, None), (2, 0)]
+    # Action 1 touches the overlay and runs in the parent, but it still
+    # occupies a slot; action 2 reuses that slot afterwards.
+    assert dispatched == [(0, 0), (1, 0), (2, 0)]
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
 
 
@@ -547,7 +547,7 @@ def test_slot_executor_serial_fallback_notifies_on_dispatch(
         on_dispatch=lambda index, slot: dispatched.append((index, slot)),
     ).run()
 
-    assert dispatched == [(0, None), (1, None)]
+    assert dispatched == [(0, 0), (1, 0)]
     assert executed == actions
     assert result.max_concurrent == 1
 

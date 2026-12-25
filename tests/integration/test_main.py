@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import multiprocessing
 import runpy
 import sys
 import textwrap
@@ -104,6 +105,22 @@ def test_main_no_args(mocker, capfd):
     assert Path("parts/bar").is_dir()
     assert Path("stage").is_dir()
     assert Path("prime").is_dir()
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="parallel lifecycle execution requires fork",
+)
+def test_main_parallel_actions_include_slot_labels(mocker, capfd):
+    Path("parts.yaml").write_text(parts_yaml)
+
+    mocker.patch.object(sys, "argv", ["cmd", "--slots", "2"])
+    main.main()
+
+    out, _err = capfd.readouterr()
+    lines = out.strip().splitlines()
+    assert lines
+    assert all(line.startswith("Execute<slot ") for line in lines)
 
 
 def test_main_missing_parts_file(mocker, capfd):

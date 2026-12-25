@@ -261,3 +261,11 @@ def test_cli_parses_slots(monkeypatch) -> None:
 
     assert options.slots == 3
     assert options.command == "build"
+
+
+@pytest.mark.parametrize(
+    ("slot", "expected"),
+    [(0, "<slot 0>"), (2, "<slot 2>")],
+)
+def test_dispatch_label(slot: int, expected: str) -> None:
+    assert main._format_dispatch_label(slot) == expected

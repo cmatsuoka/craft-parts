@@ -160,7 +160,7 @@ class SlotExecutor:
         footprints: Sequence[Any],
         policy: str = "lowest",
         emit: Callable[[int, str, str], None] | None = None,
-        on_dispatch: Callable[[int, int | None], None] | None = None,
+        on_dispatch: Callable[[int, int], None] | None = None,
         stdout: Stream = None,
         stderr: Stream = None,
     ) -> None:
@@ -222,9 +222,6 @@ class SlotExecutor:
 
             def launch(index: int) -> Future[Outcome]:
                 events.append(("start", index))
-                if index in self._serial_actions:
-                    self._notify_dispatch(index, None)
-                    return self._launch_serial_action(index)
                 slot = next(
                     candidate
                     for candidate in range(self._slots)
@@ -233,6 +230,8 @@ class SlotExecutor:
                 busy_slots.add(slot)
                 action_slot[index] = slot
                 self._notify_dispatch(index, slot)
+                if index in self._serial_actions:
+                    return self._launch_serial_action(index)
                 return pool.submit(_worker_run, index)
 
             def on_done(outcome: Outcome) -> None:
@@ -291,7 +290,7 @@ class SlotExecutor:
         events: list[tuple[str, int]] = []
         for index in range(len(self._actions)):
             events.append(("start", index))
-            self._notify_dispatch(index, None)
+            self._notify_dispatch(index, 0)
             outcome = self._execute_in_parent(index)
             outcomes[index] = outcome
             events.append(("finish", index))
@@ -299,11 +298,10 @@ class SlotExecutor:
                 break
         return RunResult(outcomes, events)
 
-    def _notify_dispatch(self, index: int, slot: int | None) -> None:
+    def _notify_dispatch(self, index: int, slot: int) -> None:
         """Report that an action is about to be dispatched or executed.
 
-        :param slot: The slot assigned to the action, or ``None`` if the
-           action runs in the parent process instead of a worker slot.
+        :param slot: The execution slot occupied by the action.
         """
         if self._on_dispatch is not None:
             self._on_dispatch(index, slot)

@@ -158,7 +158,11 @@ def _do_step(lcm: craft_parts.LifecycleManager, options: argparse.Namespace) -> 
         if options.slots > 1:
 
             def report_dispatch(index: int, slot: int | None) -> None:
-                label = "" if slot is None else f"<slot {slot}>"
+                if slot is None:
+                    raise RuntimeError(
+                        "parallel action was dispatched without an execution slot"
+                    )
+                label = _format_dispatch_label(slot)
                 print(f"Execute{label}: {_action_message(to_execute[index])}")
 
             ctx.execute(
@@ -181,6 +185,10 @@ def _do_clean(lcm: craft_parts.LifecycleManager, options: argparse.Namespace) ->
         print("Clean all parts.")
 
     lcm.clean(Step.PULL, part_names=options.parts)
+
+
+def _format_dispatch_label(slot: int) -> str:
+    return f"<slot {slot}>"
 
 
 def _action_message(action: craft_parts.Action) -> str:

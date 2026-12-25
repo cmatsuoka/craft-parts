@@ -87,7 +87,15 @@ class Scheduler:
             while ready and len(running) < self._slots:
                 index = ready.pop(0) if self._policy == "lowest" else ready.pop()
                 pending.remove(index)
-                running[launch(index)] = index
+                future = launch(index)
+                running[future] = index
+                # Parent-process actions complete inside launch().  If one
+                # already failed, stop dispatching so no action with a higher
+                # index starts after the failure point (relevant under the
+                # aggressive overlay policy, where other actions may be ready
+                # alongside a serial action).
+                if future.done() and _failed(future):
+                    break
 
             if not running:
                 break
@@ -151,6 +159,12 @@ class OrderedEmitter:
                 f"output for action {self._next} was never emitted "
                 f"(stop_after={self._stop_after}, count={self._count})"
             )
+
+
+def _failed(future: Future[Outcome]) -> bool:
+    if future.exception() is not None:
+        return True
+    return not future.result().ok
 
 
 def _read(path: Path | None) -> str:
