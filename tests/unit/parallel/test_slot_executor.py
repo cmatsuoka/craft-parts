@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import random
 import sys
@@ -432,39 +431,8 @@ def test_slot_executor_serializes_rerun_actions(tmp_path: Path) -> None:
     assert result.max_concurrent == 1
 
 
-def test_slot_executor_serializes_project_vars_touching_plans(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    action = SimpleNamespace(
-        part_name="plain",
-        step=SimpleNamespace(name="BUILD"),
-        action_type=SimpleNamespace(name="RUN"),
-    )
-    footprint = SimpleNamespace(reads=frozenset({"project-vars"}), writes=frozenset())
-    executed = []
-
-    def execute(value, **_kwargs):
-        executed.append(value)
-
-    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
-
-    with caplog.at_level(logging.WARNING, logger="craft_parts.parallel.slot_executor"):
-        result = SlotExecutor(
-            context,
-            [action],
-            [set()],
-            slots=2,
-            log_dir=tmp_path,
-            footprints=[footprint],
-        ).run()
-
-    assert executed == [action]
-    assert result.max_concurrent == 1
-    assert "project variables" in caplog.text
-
-
-def test_slot_executor_serializes_whole_project_vars_plan(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+def test_slot_executor_does_not_serialize_project_vars_actions(
+    tmp_path: Path,
 ) -> None:
     actions = [
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
@@ -472,28 +440,29 @@ def test_slot_executor_serializes_whole_project_vars_plan(
     ]
     footprints = [
         Footprint(reads=frozenset(), writes=frozenset()),
-        Footprint(reads=frozenset(), writes=frozenset({"project-vars"})),
+        Footprint(reads=frozenset({"project-vars"}), writes=frozenset()),
     ]
-    executed = []
+    parent_pid = os.getpid()
 
     def execute(action, **_kwargs):
-        executed.append((action, os.getpid()))
+        (tmp_path / f"{action.label}.pid").write_text(str(os.getpid()))
 
     context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
-    with caplog.at_level(logging.WARNING, logger="craft_parts.parallel.slot_executor"):
-        result = SlotExecutor(
-            context,
-            actions,
-            [set(), set()],
-            slots=2,
-            log_dir=tmp_path,
-            footprints=footprints,
-        ).run()
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=footprints,
+    ).run()
 
-    assert [action for action, _ in executed] == actions
-    assert all(pid == os.getpid() for _, pid in executed)
-    assert result.max_concurrent == 1
-    assert "project variables" in caplog.text
+    # Project variables don't affect scheduling: the scriptlet-reading
+    # action still runs in a worker slot.
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert result.max_concurrent == 2
+    for label in ("a", "b"):
+        assert int((tmp_path / f"{label}.pid").read_text()) != parent_pid
 
 
 def test_slot_executor_notifies_on_dispatch(tmp_path: Path) -> None:
@@ -651,7 +620,7 @@ def test_slot_executor_serial_fallback_forwards_streams(tmp_path: Path) -> None:
         [set()],
         slots=2,
         log_dir=tmp_path,
-        footprints=[Footprint(reads=frozenset({"project-vars"}), writes=frozenset())],
+        footprints=[Footprint(reads=frozenset(), writes=frozenset({"overlay"}))],
         stdout=sys.stdout,
         stderr=sys.stderr,
     ).run()

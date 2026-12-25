@@ -144,10 +144,9 @@ class SlotExecutor:
 
     Overlay-touching actions stay in the parent process because the overlay
     manager keeps mount and layer state there, and they act as barriers
-    between the parallel actions surrounding them. Plans touching project
-    variables run entirely in the parent because project variable updates
-    must be visible to later actions. The execution context's private
-    executor is otherwise inherited by forked workers.
+    between the parallel actions surrounding them. Project variables don't
+    affect scheduling. The execution context's private executor is otherwise
+    inherited by forked workers.
     """
 
     def __init__(  # noqa: PLR0913
@@ -178,10 +177,6 @@ class SlotExecutor:
             if _action_touches_overlay(action, part_list)
             or "overlay" in (footprint.reads | footprint.writes)
         )
-        self._serialize_all = any(
-            "project-vars" in (footprint.reads | footprint.writes)
-            for footprint in footprints
-        )
         self._context = execution_context
         self._actions = list(actions)
         self._prerequisites = list(prerequisites)
@@ -200,12 +195,6 @@ class SlotExecutor:
         scheduler = Scheduler(
             self._effective_prerequisites(), self._slots, self._policy
         )
-        if self._serialize_all:
-            logger.warning(
-                "parallel execution is disabled for a plan touching project "
-                "variables; executing serially",
-            )
-            return self._run_serial()
         if "fork" not in multiprocessing.get_all_start_methods():
             logger.warning("fork is unavailable; executing the parallel plan serially")
             return self._run_serial()
