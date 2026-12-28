@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 import craft_parts
 import pytest
-from craft_parts import Step
+from craft_parts import ProjectVar, ProjectVarInfo, Step
 from craft_parts.parallel.slot_executor import SlotExecutor
 
 if TYPE_CHECKING:
@@ -164,6 +164,59 @@ def test_parallel_lifecycle_with_aggressive_prime_policy_matches_serial(
         target_step=Step.PRIME,
     )
 
+    assert parallel_tree == serial_tree
+    assert parallel_result is not None
+    assert parallel_result.max_concurrent > 1
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="parallel lifecycle execution requires fork",
+)
+def test_parallel_lifecycle_propagates_project_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parts = {
+        "parts": {
+            "part1": {
+                "plugin": "nil",
+                "override-build": "craftctl set version=xx",
+            },
+            "part2": {"plugin": "nil", "after": ["part1"]},
+        }
+    }
+
+    def run(work_dir: Path, *, slots: int) -> tuple[str | None, dict]:
+        lifecycle = craft_parts.LifecycleManager(
+            parts,
+            application_name="parallel_slots_project_vars",
+            cache_dir=work_dir / "cache",
+            work_dir=work_dir,
+            project_vars=ProjectVarInfo.unmarshal(
+                {"version": ProjectVar(value="", part_name="part1").marshal()}
+            ),
+        )
+        actions = lifecycle.plan(Step.BUILD)
+        with lifecycle.action_executor(slots=slots) as context:
+            context.execute(actions)
+        return lifecycle.project_info.get_project_var("version"), _tree(work_dir)
+
+    serial_version, serial_tree = run(tmp_path / "serial", slots=1)
+
+    parallel_result = None
+    original_run = SlotExecutor.run
+
+    def capture_run(executor: SlotExecutor):
+        nonlocal parallel_result
+        parallel_result = original_run(executor)
+        return parallel_result
+
+    monkeypatch.setattr(SlotExecutor, "run", capture_run)
+    parallel_version, parallel_tree = run(tmp_path / "parallel", slots=2)
+
+    assert serial_version == "xx"
+    assert parallel_version == serial_version
     assert parallel_tree == serial_tree
     assert parallel_result is not None
     assert parallel_result.max_concurrent > 1

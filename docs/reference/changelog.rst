@@ -62,6 +62,10 @@ New features:
 
 Bug fixes:
 
+- Propagate project variable updates made by parallel worker actions back to
+  the parent process so adopted project fields are available to later actions
+  and packaging.
+
 - Serialize stage package fetching across parallel workers to prevent
   concurrent updates to the shared apt stage cache from leaving a worker with
   an incomplete package index.

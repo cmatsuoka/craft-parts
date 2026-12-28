@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from craft_parts import ProjectVar, ProjectVarInfo
 from craft_parts.parallel import scheduler
 from craft_parts.parallel.footprints import Footprint
 from craft_parts.parallel.scheduler import (
@@ -705,6 +706,102 @@ def test_slot_executor_does_not_serialize_project_vars_actions(
     assert result.max_concurrent == 2
     for label in ("a", "b"):
         assert int((tmp_path / f"{label}.pid").read_text()) != parent_pid
+
+
+def test_slot_executor_merges_worker_project_vars(tmp_path: Path) -> None:
+    project_vars = ProjectVarInfo.unmarshal({"version": {"value": ""}})
+    action = SimpleNamespace(
+        step=SimpleNamespace(name="BUILD"), label="a", part_name="part1"
+    )
+
+    def execute(_action, **_kwargs):
+        project_vars["version"] = ProjectVar(
+            value="xx", updated=True, part_name="part1"
+        )
+
+    context = SimpleNamespace(
+        _executor=SimpleNamespace(
+            _project_info=SimpleNamespace(project_vars=project_vars),
+            execute=execute,
+        )
+    )
+    result = SlotExecutor(
+        context,
+        [action],
+        [set()],
+        slots=1,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(1),
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    version = project_vars["version"]
+    assert isinstance(version, ProjectVar)
+    assert version.value == "xx"
+    assert version.updated
+
+
+def test_slot_executor_resets_worker_project_vars_between_tasks(
+    tmp_path: Path,
+) -> None:
+    project_vars = ProjectVarInfo.unmarshal({"version": {"value": ""}})
+    actions = [
+        SimpleNamespace(
+            step=SimpleNamespace(name="BUILD"), label="a", part_name="part1"
+        ),
+        SimpleNamespace(
+            step=SimpleNamespace(name="OVERLAY"), label="b", part_name="part2"
+        ),
+        SimpleNamespace(
+            step=SimpleNamespace(name="BUILD"), label="c", part_name="part1"
+        ),
+    ]
+    parent_pid = os.getpid()
+
+    def execute(action, **_kwargs):
+        (tmp_path / f"{action.label}.pid").write_text(str(os.getpid()))
+        current = project_vars["version"]
+        assert isinstance(current, ProjectVar)
+        if action.label == "a":
+            assert current.value == ""
+            project_vars["version"] = ProjectVar(
+                value="aa", updated=True, part_name="part1"
+            )
+        elif action.label == "b":
+            assert os.getpid() == parent_pid
+            project_vars["version"] = ProjectVar(
+                value="bb", updated=True, part_name="part2"
+            )
+        else:
+            # The pooled worker reused for this task inherited its local
+            # state from task "a"; without the dispatch-time snapshot the
+            # parent's "bb" update (merged after the worker forked) would be
+            # invisible here.
+            assert os.getpid() != parent_pid
+            assert current.value == "bb"
+
+    context = SimpleNamespace(
+        _executor=SimpleNamespace(
+            _project_info=SimpleNamespace(project_vars=project_vars),
+            execute=execute,
+        )
+    )
+    result = SlotExecutor(
+        context,
+        actions,
+        [set(), {0}, {1}],
+        slots=1,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(len(actions)),
+    ).run()
+
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert (tmp_path / "a.pid").read_text() == (tmp_path / "c.pid").read_text()
+    assert (tmp_path / "b.pid").read_text() == str(parent_pid)
+    version = project_vars["version"]
+    assert isinstance(version, ProjectVar)
+    assert version.value == "bb"
 
 
 def test_slot_executor_notifies_on_dispatch(tmp_path: Path) -> None:

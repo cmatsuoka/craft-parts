@@ -29,6 +29,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from craft_parts import packages
+from craft_parts.infos import ProjectVarInfo
 from craft_parts.parts import has_overlay_visibility
 from craft_parts.utils import deb_utils
 
@@ -135,13 +136,37 @@ def _capture_fds(out_path: Path, err_path: Path) -> Generator[None]:
         os.close(saved_err)
 
 
-def _worker_run(index: int) -> Outcome:
+def _get_project_vars_snapshot() -> ProjectVarInfo | None:
+    """Return a copy of the worker's project variables, if available."""
+    if _WORKER_EXECUTOR is None:
+        return None
+    project_info = getattr(_WORKER_EXECUTOR, "_project_info", None)
+    project_vars = getattr(project_info, "project_vars", None)
+    if isinstance(project_vars, ProjectVarInfo):
+        return project_vars.model_copy(deep=True)
+    return None
+
+
+def _set_project_vars_snapshot(project_vars: ProjectVarInfo) -> None:
+    """Replace the current process's project variables with a snapshot."""
+    if _WORKER_EXECUTOR is None:
+        return
+    project_info = getattr(_WORKER_EXECUTOR, "_project_info", None)
+    current = getattr(project_info, "project_vars", None)
+    if isinstance(current, ProjectVarInfo):
+        current.root.clear()
+        current.root.update(project_vars.model_copy(deep=True).root)
+
+
+def _worker_run(index: int, project_vars: ProjectVarInfo | None = None) -> Outcome:
     """Execute one action using state inherited from the parent process."""
     if _WORKER_EXECUTOR is None or _WORKER_ACTIONS is None or _WORKER_LOG_DIR is None:
         raise RuntimeError("parallel worker was not initialized")
     out_path = _WORKER_LOG_DIR / f"{index:04d}.out"
     err_path = _WORKER_LOG_DIR / f"{index:04d}.err"
     try:
+        if project_vars is not None:
+            _set_project_vars_snapshot(project_vars)
         with _capture_fds(out_path, err_path):
             _WORKER_EXECUTOR.execute(_WORKER_ACTIONS[index])
     except BaseException as exc:  # noqa: BLE001 - return worker failures
@@ -153,8 +178,15 @@ def _worker_run(index: int) -> Outcome:
             error_message=str(exc),
             out_path=out_path,
             err_path=err_path,
+            project_vars=_get_project_vars_snapshot(),
         )
-    return Outcome(index, ok=True, out_path=out_path, err_path=err_path)
+    return Outcome(
+        index,
+        ok=True,
+        out_path=out_path,
+        err_path=err_path,
+        project_vars=_get_project_vars_snapshot(),
+    )
 
 
 def _get_part_list(execution_context: object) -> list[Part]:
@@ -262,8 +294,10 @@ class SlotExecutor:
     manager keeps mount and layer state there. By default they also act as
     barriers between the parallel actions surrounding them; the aggressive
     overlay policy only chains them in plan order. Project variables don't
-    affect scheduling. The execution context's private executor is otherwise
-    inherited by forked workers.
+    force actions into the parent process: readers and writers are ordered by
+    the prerequisite graph, and updates made by workers are propagated back to
+    the parent when the worker completes. The execution context's private
+    executor is otherwise inherited by forked workers.
     """
 
     def __init__(  # noqa: PLR0913
@@ -374,19 +408,34 @@ class SlotExecutor:
                 self._notify_dispatch(index, slot)
                 if index in self._serial_actions:
                     return self._launch_serial_action(index)
-                return pool.submit(_worker_run, index)
+                return pool.submit(_worker_run, index, _get_project_vars_snapshot())
 
             def on_done(outcome: Outcome) -> None:
                 events.append(("finish", outcome.index))
                 slot = action_slot.pop(outcome.index, None)
                 if slot is not None:
                     busy_slots.discard(slot)
+                self._merge_project_vars(outcome)
                 emitter.add(outcome)
 
             outcomes = scheduler.run(launch, on_done)
 
         emitter.close()
         return RunResult(outcomes, events)
+
+    def _merge_project_vars(self, outcome: Outcome) -> None:
+        """Merge project variable updates from a worker into the parent."""
+        if outcome.project_vars is None:
+            return
+        executor = getattr(self._context, "_executor", None)
+        project_info = getattr(executor, "_project_info", None)
+        project_vars = getattr(project_info, "project_vars", None)
+        if not isinstance(project_vars, ProjectVarInfo):
+            return
+        action = self._actions[outcome.index]
+        project_vars.update_from(
+            outcome.project_vars, getattr(action, "part_name", None)
+        )
 
     def _effective_prerequisites(self) -> list[frozenset[int]]:
         """Apply the overlay and prime scheduling policies to prerequisites."""

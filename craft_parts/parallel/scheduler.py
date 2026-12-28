@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
+    from craft_parts.infos import ProjectVarInfo
+
 __all__ = ["OrderedEmitter", "Outcome", "RunResult", "Scheduler"]
 
 
@@ -39,6 +41,7 @@ class Outcome:
     error_message: str | None = None
     out_path: Path | None = None
     err_path: Path | None = None
+    project_vars: ProjectVarInfo | None = None
 
 
 class Scheduler:
