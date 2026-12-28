@@ -16,6 +16,8 @@
 
 """Support for deb files."""
 
+import contextlib
+import fcntl
 import fileinput
 import functools
 import io
@@ -28,7 +30,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -835,6 +838,13 @@ class Ubuntu(BaseRepository):
             raise errors.BuildPackagesNotInstalled(packages=package_names) from err
 
     @classmethod
+    @contextlib.contextmanager
+    def package_cache_lock(cls, cache_dir: Path) -> Generator[None]:
+        """Serialize exclusive access to the shared apt package cache."""
+        with _apt_cache_lock(cache_dir):
+            yield
+
+    @classmethod
     def fetch_stage_packages(
         cls,
         *,
@@ -905,23 +915,26 @@ class Ubuntu(BaseRepository):
 
         installed: set[str] = set()
 
-        # Update the package cache
-        cls.refresh_packages_list()
+        with _apt_cache_lock(cache_dir):
+            # Update the package cache
+            cls.refresh_packages_list()
 
-        with AptCache(stage_cache=stage_cache_dir, stage_cache_arch=arch) as apt_cache:
-            # Deduplicate `package_names` elements while preserving order
-            deduplicated_package_names = list(dict.fromkeys(package_names))
+            with AptCache(
+                stage_cache=stage_cache_dir, stage_cache_arch=arch
+            ) as apt_cache:
+                # Deduplicate `package_names` elements while preserving order
+                deduplicated_package_names = list(dict.fromkeys(package_names))
 
-            logger.debug("Marking packages: %s", deduplicated_package_names)
-            apt_cache.mark_packages(deduplicated_package_names)
-            apt_cache.unmark_packages(filtered_names)
+                logger.debug("Marking packages: %s", deduplicated_package_names)
+                apt_cache.mark_packages(deduplicated_package_names)
+                apt_cache.unmark_packages(filtered_names)
 
-            for pkg_name, pkg_version, dl_path in apt_cache.fetch_archives(
-                deb_cache_dir
-            ):
-                logger.info("Extracting stage package: %s", pkg_name)
-                installed.add(f"{pkg_name}={pkg_version}")
-                file_utils.link_or_copy(dl_path, stage_packages_path / dl_path.name)
+                for pkg_name, pkg_version, dl_path in apt_cache.fetch_archives(
+                    deb_cache_dir
+                ):
+                    logger.info("Extracting stage package: %s", pkg_name)
+                    installed.add(f"{pkg_name}={pkg_version}")
+                    file_utils.link_or_copy(dl_path, stage_packages_path / dl_path.name)
 
         return sorted(installed)
 
@@ -1034,6 +1047,47 @@ class Ubuntu(BaseRepository):
             raise errors.UnpackError(str(deb_path)) from err
 
         return output.decode().strip()
+
+
+_APT_CACHE_LOCK_POLL_INTERVAL = 1.0
+_APT_CACHE_LOCK_FIRST_WARN = 10.0
+_APT_CACHE_LOCK_WARN_INTERVAL = 60.0
+
+
+@contextlib.contextmanager
+def _apt_cache_lock(cache_dir: Path) -> Generator[None]:
+    """Serialize access to the shared apt package cache.
+
+    The lock is acquired with non-blocking attempts so a wait on a stuck
+    holder is reported periodically instead of stalling silently.
+    """
+    cache_root = Path(cache_dir)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_root / ".apt-cache.lock"
+    with lock_path.open("a") as lock_file:
+        logger.debug("Acquiring apt cache lock: %s", lock_path)
+        waited = 0.0
+        next_warn = _APT_CACHE_LOCK_FIRST_WARN
+        while True:
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if waited >= next_warn:
+                    logger.warning(
+                        "Waiting for apt cache lock held by another process (%s): %s",
+                        waited,
+                        lock_path,
+                    )
+                    next_warn = waited + _APT_CACHE_LOCK_WARN_INTERVAL
+                time.sleep(_APT_CACHE_LOCK_POLL_INTERVAL)
+                waited += _APT_CACHE_LOCK_POLL_INTERVAL
+        if waited:
+            logger.debug("Acquired apt cache lock after %.1fs: %s", waited, lock_path)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
 def get_cache_dirs(cache_dir: Path) -> tuple[Path, Path]:

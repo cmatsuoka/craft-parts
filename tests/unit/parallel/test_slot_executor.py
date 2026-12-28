@@ -913,3 +913,90 @@ def test_emitter_ignores_missing_output_files(tmp_path: Path) -> None:
     emitter.close()
 
     assert written == [(0, "", "")]
+
+
+def _stage_package_pull_action(
+    part_name: str, action_type_name: str = "RUN"
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        label=f"{part_name}-pull",
+        part_name=part_name,
+        action_type=SimpleNamespace(name=action_type_name),
+        step=SimpleNamespace(name="PULL"),
+    )
+
+
+@pytest.mark.parametrize("action_type_name", ["RUN", "RERUN"])
+def test_slot_executor_refreshes_package_list_before_stage_package_pulls(
+    tmp_path: Path, mocker, action_type_name: str
+) -> None:
+    cache_dir = tmp_path / "cache"
+    calls: list[str] = []
+    lock = mocker.patch("craft_parts.packages.Repository.package_cache_lock")
+    lock.return_value.__enter__.side_effect = lambda: calls.append("lock")
+    refresh = mocker.patch(
+        "craft_parts.packages.Repository.refresh_packages_list",
+        side_effect=lambda: calls.append("refresh"),
+    )
+    part = _part("foo")
+    part.spec.stage_packages = ["curl"]
+
+    class Executor:
+        _part_list = [part]
+        _project_info = SimpleNamespace(dirs=SimpleNamespace(cache_dir=cache_dir))
+
+        def execute(self, action, **_kwargs):
+            pass
+
+    SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        [_stage_package_pull_action("foo", action_type_name)],
+        [set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(1),
+    ).run()
+
+    refresh.assert_called_once()
+    lock.assert_called_once_with(cache_dir)
+    assert calls == ["lock", "refresh"]
+
+
+@pytest.mark.parametrize(
+    ("action_type_name", "stage_packages", "stage_slices"),
+    [
+        ("RUN", [], None),
+        ("SKIP", ["curl"], None),
+        ("UPDATE", ["curl"], None),
+        ("RUN", None, ["package_slice"]),
+        ("RUN", ["package_slice"], None),
+    ],
+)
+def test_slot_executor_skips_package_list_refresh_without_stage_package_fetch(
+    tmp_path: Path,
+    mocker,
+    action_type_name: str,
+    stage_packages: list[str] | None,
+    stage_slices: list[str] | None,
+) -> None:
+    refresh = mocker.patch("craft_parts.packages.Repository.refresh_packages_list")
+    part = _part("foo")
+    part.spec.stage_packages = stage_packages
+    part.spec.stage_slices = stage_slices
+
+    class Executor:
+        _part_list = [part]
+
+        def execute(self, action, **_kwargs):
+            pass
+
+    SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        [_stage_package_pull_action("foo", action_type_name)],
+        [set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(1),
+    ).run()
+
+    refresh.assert_not_called()

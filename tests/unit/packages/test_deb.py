@@ -15,9 +15,11 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import contextlib
+import fcntl
 import logging
 import subprocess
 import textwrap
+import threading
 from pathlib import Path
 from subprocess import CalledProcessError, CompletedProcess
 from unittest import mock
@@ -206,6 +208,90 @@ class TestPackages:
         ]
 
         assert fetched_packages == ["fake-package=1.0"]
+
+    def test_fetch_stage_packages_serializes_apt_cache(
+        self, mocker, tmp_path, fake_apt_cache
+    ):
+        mocker.patch("os.geteuid", return_value=0)
+        lock_path = tmp_path / ".apt-cache.lock"
+        lock_checked = False
+
+        def check_lock() -> None:
+            nonlocal lock_checked
+            with lock_path.open("a") as other_lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(other_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_checked = True
+
+        mocker.patch.object(deb.Ubuntu, "refresh_packages_list", side_effect=check_lock)
+        fake_apt_cache.return_value.__enter__.return_value.fetch_archives.return_value = []
+
+        deb.Ubuntu.fetch_stage_packages(
+            cache_dir=tmp_path,
+            package_names=["fake-package"],
+            stage_packages_path=tmp_path,
+            base="core",
+            arch="amd64",
+        )
+
+        assert lock_checked
+        with lock_path.open("a") as other_lock:
+            fcntl.flock(other_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(other_lock, fcntl.LOCK_UN)
+
+    def test_fetch_stage_packages_releases_apt_cache_lock_on_error(
+        self, mocker, tmp_path, fake_apt_cache, fake_deb_run
+    ):
+        mocker.patch("os.geteuid", return_value=0)
+        fake_apt_cache.return_value.__enter__.return_value.fetch_archives.side_effect = errors.PackageFetchError(
+            "http://example.com/mock.deb"
+        )
+
+        with pytest.raises(errors.PackageFetchError):
+            deb.Ubuntu.fetch_stage_packages(
+                cache_dir=tmp_path,
+                package_names=["fake-package"],
+                stage_packages_path=tmp_path,
+                base="core",
+                arch="amd64",
+            )
+
+        with (tmp_path / ".apt-cache.lock").open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+    def test_fetch_stage_packages_waits_for_held_apt_cache_lock(
+        self, mocker, tmp_path, fake_apt_cache, caplog
+    ):
+        mocker.patch("os.geteuid", return_value=0)
+        mocker.patch.object(deb, "_APT_CACHE_LOCK_POLL_INTERVAL", 0.01)
+        mocker.patch.object(deb, "_APT_CACHE_LOCK_FIRST_WARN", 0.0)
+        mocker.patch.object(deb.Ubuntu, "refresh_packages_list")
+        fake_apt_cache.return_value.__enter__.return_value.fetch_archives.return_value = []
+
+        with (tmp_path / ".apt-cache.lock").open("a") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX)
+            release = threading.Timer(0.1, fcntl.flock, (held_lock, fcntl.LOCK_UN))
+            release.start()
+            with caplog.at_level(logging.WARNING):
+                deb.Ubuntu.fetch_stage_packages(
+                    cache_dir=tmp_path,
+                    package_names=["fake-package"],
+                    stage_packages_path=tmp_path,
+                    base="core",
+                    arch="amd64",
+                )
+            release.join()
+
+        assert any(
+            "apt cache lock" in record.getMessage() for record in caplog.records
+        ), "waiting for the apt cache lock was not reported"
+
+    def test_package_cache_lock_serializes_access(self, tmp_path):
+        with deb.Ubuntu.package_cache_lock(tmp_path):
+            with (tmp_path / ".apt-cache.lock").open("a") as other_lock:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(other_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_fetch_stage_packages_marked_in_order(
         self, mocker, tmpdir, fake_apt_cache, fake_deb_run

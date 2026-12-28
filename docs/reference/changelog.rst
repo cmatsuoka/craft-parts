@@ -60,6 +60,20 @@ New features:
   slots are used, each action is announced as it's dispatched, labeled with
   the execution slot it occupies.
 
+Bug fixes:
+
+- Serialize stage package fetching across parallel workers to prevent
+  concurrent updates to the shared apt stage cache from leaving a worker with
+  an incomplete package index.
+
+- Multi-slot executions refresh the package list once in the parent process
+  before workers fork when a planned pull fetches stage packages, so workers
+  inherit the refreshed package cache instead of each re-running
+  ``apt-get update``.
+
+- Report waiting for the shared apt cache lock instead of blocking silently
+  when another process holds it.
+
 For a complete list of commits, check out the `3.0.0`_ release on GitHub.
 
 

@@ -20,6 +20,7 @@ import abc
 import contextlib
 import logging
 import os
+from collections.abc import Generator
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,19 @@ class BaseRepository(abc.ABC):
         If refreshing is not possible :class:`PackageListRefreshError`
         should be raised.
         """
+
+    @classmethod
+    @contextlib.contextmanager
+    def package_cache_lock(cls, cache_dir: Path) -> Generator[None]:  # noqa: ARG003
+        """Serialize exclusive access to package cache state.
+
+        The default implementation is a no-op. Backends that share mutable
+        package cache state through ``cache_dir`` between processes must
+        override it to provide mutual exclusion.
+
+        :param cache_dir: The package cache directory to lock.
+        """
+        yield
 
     @classmethod
     @abc.abstractmethod

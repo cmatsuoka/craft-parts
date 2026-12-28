@@ -28,7 +28,9 @@ from contextlib import contextmanager
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from craft_parts import packages
 from craft_parts.parts import has_overlay_visibility
+from craft_parts.utils import deb_utils
 
 from .scheduler import OrderedEmitter, Outcome, RunResult, Scheduler
 
@@ -160,6 +162,22 @@ def _get_part_list(execution_context: object) -> list[Part]:
     return list(getattr(executor, "_part_list", ()))
 
 
+def _get_cache_dir(execution_context: object) -> Path | None:
+    executor = getattr(execution_context, "_executor", None)
+    dirs = getattr(getattr(executor, "_project_info", None), "dirs", None)
+    return getattr(dirs, "cache_dir", None)
+
+
+@contextmanager
+def _package_cache_lock(execution_context: object) -> Generator[None]:
+    cache_dir = _get_cache_dir(execution_context)
+    if cache_dir is None:
+        yield
+        return
+    with packages.Repository.package_cache_lock(cache_dir):
+        yield
+
+
 # Overlay work is intrinsically serial while the stack is being assembled:
 # each layer is built on top of the layers below it (whiteouts, opaque dirs,
 # copy-ups, package installs/scripts), layer order is fixed, and layer hashes
@@ -199,6 +217,42 @@ def _action_touches_overlay(action: object, part_list: list[Part]) -> bool:
             or has_overlay_visibility(part, part_list=part_list)
         )
     return False
+
+
+def _action_fetches_stage_packages(action: object, part_list: list[Part]) -> bool:
+    """Return whether executing action will fetch stage packages.
+
+    Mirrors the conditions under which serial execution reaches
+    ``refresh_packages_list``: a pull action that runs the pull handler
+    (``UPDATE`` only updates source files) for a part whose effective
+    stage package list is not made only of Chisel slices.
+    """
+    step_name = getattr(getattr(action, "step", None), "name", None)
+    if step_name != "PULL":
+        return False
+    action_type_name = getattr(getattr(action, "action_type", None), "name", None)
+    if action_type_name not in ("RUN", "RERUN"):
+        return False
+
+    part_name = getattr(action, "part_name", None)
+    part = next(
+        (
+            candidate
+            for candidate in part_list
+            if getattr(candidate, "name", None) == part_name
+        ),
+        None,
+    )
+    if part is None:
+        return False
+
+    spec = getattr(part, "spec", None)
+    package_names = getattr(spec, "stage_packages", None) or getattr(
+        spec, "stage_slices", None
+    )
+    if not package_names:
+        return False
+    return not deb_utils.has_slices(package_names)
 
 
 class SlotExecutor:
@@ -279,6 +333,24 @@ class SlotExecutor:
         _WORKER_EXECUTOR = self._context._executor  # noqa: SLF001
         _WORKER_ACTIONS = self._actions
         _WORKER_LOG_DIR = self._log_dir
+
+        # Refresh the package list in the parent before forking so workers
+        # inherit the populated per-process cache entry and the whole run
+        # performs at most one refresh, matching serial execution. Only do it
+        # when a planned pull will fetch stage packages, i.e. when serial
+        # execution would refresh as well. A failure here is not fatal:
+        # workers that actually fetch packages retry the refresh themselves,
+        # under the package cache lock.
+        part_list = _get_part_list(self._context)
+        if any(
+            _action_fetches_stage_packages(action, part_list)
+            for action in self._actions
+        ):
+            try:
+                with _package_cache_lock(self._context):
+                    packages.Repository.refresh_packages_list()
+            except packages.errors.PackageListRefreshError as exc:
+                logger.warning("Could not refresh the package list: %s", exc)
 
         events: list[tuple[str, int]] = []
         emitter = OrderedEmitter(len(self._actions), self._emit)
