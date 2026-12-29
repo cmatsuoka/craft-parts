@@ -18,11 +18,12 @@
 
 from .footprints import Footprint, PlanContext, Tier, footprint, resources
 from .scheduler import OrderedEmitter, Outcome, RunResult, Scheduler
-from .slot_executor import OverlayPolicy, PrimePolicy, SlotExecutor
+from .slot_executor import MAIN_SLOT, OverlayPolicy, PrimePolicy, SlotExecutor
 from .tracker import PrerequisiteTracker
 
 __all__ = [
     "Footprint",
+    "MAIN_SLOT",
     "OrderedEmitter",
     "Outcome",
     "OverlayPolicy",

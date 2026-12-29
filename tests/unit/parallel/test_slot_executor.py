@@ -35,7 +35,7 @@ from craft_parts.parallel.scheduler import (
     Outcome,
     Scheduler,
 )
-from craft_parts.parallel.slot_executor import SlotExecutor
+from craft_parts.parallel.slot_executor import SlotExecutor, _mark_slot_output
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -220,7 +220,10 @@ def test_slot_executor_captures_worker_output(tmp_path: Path) -> None:
         True,
         True,
     ]
-    assert emitted == [(0, "first\n", ""), (1, "second\n", "")]
+    assert emitted == [
+        (0, "<slot 1> first\n", ""),
+        (1, "<slot 1> second\n", ""),
+    ]
     assert result.events == [
         ("start", 0),
         ("finish", 0),
@@ -586,7 +589,10 @@ def test_slot_executor_aggressive_prime_policy_primes_after_own_stage(
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
     assert (tmp_path / "prime-b.done").exists()
     assert sorted(index for index, _slot in dispatched) == list(range(len(actions)))
-    assert all(slot is not None and 0 <= slot < 2 for _index, slot in dispatched)
+    assert all(
+        slot is not None and (slot == 0 or 1 <= slot <= 2)
+        for _index, slot in dispatched
+    )
 
 
 def test_slot_executor_aggressive_overlay_policy_overlaps_with_pull(
@@ -645,7 +651,10 @@ def test_slot_executor_aggressive_overlay_policy_overlaps_with_pull(
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
     assert (tmp_path / "overlay-b.done").exists()
     assert sorted(index for index, _slot in dispatched) == [0, 1, 2, 3]
-    assert all(slot is not None and 0 <= slot < 2 for _index, slot in dispatched)
+    assert all(
+        slot is not None and (slot == 0 or 1 <= slot <= 2)
+        for _index, slot in dispatched
+    )
     slots = dict(dispatched)
     assert slots[1] != slots[2]
 
@@ -824,7 +833,7 @@ def test_slot_executor_notifies_on_dispatch(tmp_path: Path) -> None:
         on_dispatch=lambda index, slot: dispatched.append((index, slot)),
     ).run()
 
-    assert dispatched == [(0, 0), (1, 1)]
+    assert dispatched == [(0, 1), (1, 2)]
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
 
 
@@ -855,9 +864,10 @@ def test_slot_executor_reuses_slots_and_reports_serial_actions(
         on_dispatch=lambda index, slot: dispatched.append((index, slot)),
     ).run()
 
-    # Action 1 touches the overlay and runs in the parent, but it still
-    # occupies a slot; action 2 reuses that slot afterwards.
-    assert dispatched == [(0, 0), (1, 0), (2, 0)]
+    # Worker slots are numbered from 1. Action 1 touches the overlay and
+    # runs in the parent, so it reports the main slot while still occupying
+    # a lane internally; action 2 reuses that lane afterwards.
+    assert dispatched == [(0, 1), (1, 0), (2, 1)]
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
 
 
@@ -941,19 +951,26 @@ def test_slot_executor_allows_plain_part_action(tmp_path: Path) -> None:
     assert executed == []  # executed in the worker process, not the parent
 
 
-def test_slot_executor_serial_fallback_forwards_streams(tmp_path: Path) -> None:
+def test_slot_executor_parent_action_output_is_live_and_prefixed(
+    capfd, tmp_path: Path
+) -> None:
     action = SimpleNamespace(
         part_name="plain",
         step=SimpleNamespace(name="BUILD"),
         action_type=SimpleNamespace(name="RUN"),
     )
-    calls = []
+    emitted = []
 
-    def execute(value, **kwargs):
-        calls.append((value, kwargs))
+    def execute(_value, **_kwargs):
+        # Stream-routed output, raw file descriptor output, and output
+        # without a trailing newline must all arrive prefixed and
+        # line-terminated, live rather than buffered into the emitter.
+        print("parent out", flush=True)
+        os.write(1, b"partial")
+        os.write(2, b"parent err\n")
 
     context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
-    SlotExecutor(
+    result = SlotExecutor(
         context,
         [action],
         [set()],
@@ -962,9 +979,47 @@ def test_slot_executor_serial_fallback_forwards_streams(tmp_path: Path) -> None:
         footprints=[Footprint(reads=frozenset(), writes=frozenset({"overlay"}))],
         stdout=sys.stdout,
         stderr=sys.stderr,
+        emit=lambda index, out, err: emitted.append((index, out, err)),
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    assert result.outcomes[0].out_path is None
+    captured = capfd.readouterr()
+    assert captured.out == "<slot 0> parent out\n<slot 0> partial\n"
+    assert captured.err == "<slot 0> parent err\n"
+    assert emitted == [(0, "", "")]
+
+
+def test_slot_executor_serial_fallback_forwards_streams(
+    monkeypatch, tmp_path: Path
+) -> None:
+    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
+    calls = []
+
+    def execute(value, **kwargs):
+        calls.append((value, kwargs))
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    monkeypatch.setattr("multiprocessing.get_all_start_methods", lambda: ["spawn"])
+    SlotExecutor(
+        context,
+        [action],
+        [set()],
+        slots=2,
+        log_dir=tmp_path,
+        footprints=_footprints(1),
+        stdout=sys.stdout,
+        stderr=sys.stderr,
     ).run()
 
     assert calls == [(action, {"stdout": sys.stdout, "stderr": sys.stderr})]
+
+
+def test_mark_slot_output_terminates_trailing_line() -> None:
+    assert _mark_slot_output("tail", 2) == "<slot 2> tail\n"
+    assert _mark_slot_output("line\n", 1) == "<slot 1> line\n"
+    assert _mark_slot_output("", 1) == ""
 
 
 def test_slot_executor_clears_stale_logs(tmp_path: Path) -> None:

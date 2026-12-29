@@ -21,7 +21,9 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import select
 import sys
+import threading
 import traceback
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
@@ -40,12 +42,16 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Generator, Sequence
     from pathlib import Path
-    from typing import Any
+    from typing import Any, TextIO
 
     from craft_parts.executor.step_handler import Stream
     from craft_parts.parts import Part
 
-__all__ = ["OverlayPolicy", "PrimePolicy", "SlotExecutor"]
+__all__ = ["MAIN_SLOT", "OverlayPolicy", "PrimePolicy", "SlotExecutor"]
+
+# Slot label used for actions executed in the orchestrator process. Worker
+# slots are reported one-based, so 0 cannot collide with a worker slot.
+MAIN_SLOT = 0
 
 
 class OverlayPolicy(str, Enum):
@@ -136,6 +142,194 @@ def _capture_fds(out_path: Path, err_path: Path) -> Generator[None]:
         os.close(saved_err)
 
 
+def _stream_fileno(stream: Stream) -> int | None:
+    """Return the writable descriptor a stream goes to, if it has one."""
+    if isinstance(stream, int):
+        return stream if stream >= 0 else None
+    if stream is None:
+        return None
+    try:
+        fileno = stream.fileno()
+    except (OSError, ValueError):
+        return None
+    return fileno if fileno >= 0 else None
+
+
+class _SlotOutputSink:
+    """Write prefixed output bytes to a stream resolved before redirection.
+
+    ``stream`` is resolved once, while file descriptors are still
+    untouched: ``None`` writes to the default descriptor, descriptors that
+    are about to be redirected are written through the copies saved before
+    redirection, subprocess sentinels such as ``DEVNULL`` drop the output,
+    and streams without a usable descriptor are written through the stream
+    object itself.
+    """
+
+    def __init__(self, stream: Stream, saved: dict[int, int], default_fd: int) -> None:
+        self._fd = -1
+        self._text: TextIO | None = None
+        if stream is None:
+            self._fd = saved[default_fd]
+        elif isinstance(stream, int):
+            if stream >= 0:
+                self._fd = saved.get(stream, stream)
+        else:
+            fileno = _stream_fileno(stream)
+            if fileno is None:
+                self._text = stream
+            elif fileno in saved:
+                self._fd = saved[fileno]
+            else:
+                # A separate, unredirected descriptor: writing through the
+                # stream object cannot feed the pump its own output.
+                self._text = stream
+
+    def write(self, data: bytes) -> None:
+        """Write ``data``, ignoring failures of the underlying target."""
+        if not data:
+            return
+        if self._text is not None:
+            self._text.write(data.decode("utf-8", errors="replace"))
+            self._text.flush()
+            return
+        if self._fd < 0:
+            return
+        while data:
+            try:
+                written = os.write(self._fd, data)
+            except OSError:
+                return
+            if not written:
+                return
+            data = data[written:]
+
+
+def _pump_lines(
+    read_fd: int,
+    sink: _SlotOutputSink,
+    marker: bytes,
+    stop: threading.Event,
+) -> None:
+    """Forward pipe contents to ``sink``, prefixing each line with ``marker``."""
+    pending = bytearray()
+
+    def emit_complete_lines() -> None:
+        while True:
+            position = pending.find(b"\n")
+            if position < 0:
+                return
+            sink.write(marker + bytes(pending[: position + 1]))
+            del pending[: position + 1]
+
+    while not stop.is_set():
+        try:
+            readable, _, _ = select.select([read_fd], [], [], 0.1)
+            if not readable:
+                continue
+            data = os.read(read_fd, 65536)
+        except (OSError, ValueError):
+            break
+        if not data:
+            break  # end of file: every write end was closed
+        pending.extend(data)
+        emit_complete_lines()
+
+    # The descriptors were restored: drain what is left without blocking.
+    while True:
+        try:
+            readable, _, _ = select.select([read_fd], [], [], 0)
+            if not readable:
+                break
+            data = os.read(read_fd, 65536)
+        except (OSError, ValueError):
+            break
+        if not data:
+            break
+        pending.extend(data)
+        emit_complete_lines()
+
+    if pending:
+        # Terminate the trailing partial line so it cannot merge with the
+        # output of the next action.
+        sink.write(marker + bytes(pending) + b"\n")
+
+
+@contextmanager
+def _live_slot_output(slot: int, stdout: Stream, stderr: Stream) -> Generator[None]:
+    """Route all output issued in this process through prefixed live streams.
+
+    Descriptors 1 and 2, plus whatever descriptors ``sys.stdout`` and
+    ``sys.stderr`` actually go to (they can differ from 1 and 2, for
+    instance under capture harnesses), are redirected to pipes so that
+    logging, ``print()``, and subprocess output issued during a
+    parent-process action is captured together with the action's stream
+    output. Pump threads forward complete lines to the original outputs,
+    prefixed with the slot label, as they arrive.
+    """
+    marker = f"<slot {slot}> ".encode()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    out_fds = list(
+        dict.fromkeys(fd for fd in (1, _stream_fileno(sys.stdout)) if fd is not None)
+    )
+    # A pathological swap of the stdio descriptors must not pipe the same
+    # descriptor twice: stdout wins, and stderr falls back to its saved copy.
+    err_fds = [
+        fd
+        for fd in dict.fromkeys(
+            fd for fd in (2, _stream_fileno(sys.stderr)) if fd is not None
+        )
+        if fd not in out_fds
+    ]
+    saved: dict[int, int] = {fd: os.dup(fd) for fd in (*out_fds, *err_fds)}
+    out_read, out_write = os.pipe()
+    err_read, err_write = os.pipe()
+    stop = threading.Event()
+    threads: list[threading.Thread] = []
+    try:
+        for fd in out_fds:
+            os.dup2(out_write, fd)
+        for fd in err_fds:
+            os.dup2(err_write, fd)
+        os.close(out_write)
+        os.close(err_write)
+        out_write = err_write = -1
+        sinks = (
+            _SlotOutputSink(stdout, saved, 1),
+            _SlotOutputSink(stderr, saved, 2),
+        )
+        for read_fd, sink in zip((out_read, err_read), sinks, strict=True):
+            thread = threading.Thread(
+                target=_pump_lines,
+                args=(read_fd, sink, marker, stop),
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+        yield
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            for fd, original in saved.items():
+                os.dup2(original, fd)
+            stop.set()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=5)
+            for fd in (
+                out_write,
+                err_write,
+                out_read,
+                err_read,
+                *saved.values(),
+            ):
+                if fd >= 0:
+                    os.close(fd)
+
+
 def _get_project_vars_snapshot() -> ProjectVarInfo | None:
     """Return a copy of the worker's project variables, if available."""
     if _WORKER_EXECUTOR is None:
@@ -156,6 +350,18 @@ def _set_project_vars_snapshot(project_vars: ProjectVarInfo) -> None:
     if isinstance(current, ProjectVarInfo):
         current.root.clear()
         current.root.update(project_vars.model_copy(deep=True).root)
+
+
+def _mark_slot_output(text: str, slot: int) -> str:
+    """Prefix each output line with the slot that produced it."""
+    if not text:
+        return text
+    if not text.endswith("\n"):
+        # Terminate the trailing line so this chunk cannot merge with the
+        # output of the next action.
+        text += "\n"
+    marker = f"<slot {slot}> "
+    return "".join(f"{marker}{line}" for line in text.splitlines(keepends=True))
 
 
 def _worker_run(index: int, project_vars: ProjectVarInfo | None = None) -> Outcome:
@@ -387,12 +593,22 @@ class SlotExecutor:
                 logger.warning("Could not refresh the package list: %s", exc)
 
         events: list[tuple[str, int]] = []
-        emitter = OrderedEmitter(len(self._actions), self._emit)
-        # ProcessPoolExecutor doesn't expose which worker process runs a task,
-        # so slots are tracked as orchestrator-level lanes: the lowest free
-        # lane is assigned at dispatch and released at completion.
-        busy_slots: set[int] = set()
         action_slot: dict[int, int] = {}
+        output_slot: dict[int, int] = {}
+
+        def emit_with_slot(index: int, out_text: str, err_text: str) -> None:
+            slot = output_slot.get(index)
+            if slot is not None:
+                out_text = _mark_slot_output(out_text, slot)
+                err_text = _mark_slot_output(err_text, slot)
+            self._emit(index, out_text, err_text)
+
+        emitter = OrderedEmitter(len(self._actions), emit_with_slot)
+        # ProcessPoolExecutor doesn't expose which worker process runs a task,
+        # so slots are tracked as orchestrator-level lanes numbered 1 to
+        # slots: the lowest free lane is assigned at dispatch and released at
+        # completion.
+        busy_slots: set[int] = set()
         context = multiprocessing.get_context("fork")
         with ProcessPoolExecutor(max_workers=self._slots, mp_context=context) as pool:
 
@@ -400,19 +616,21 @@ class SlotExecutor:
                 events.append(("start", index))
                 slot = next(
                     candidate
-                    for candidate in range(self._slots)
+                    for candidate in range(1, self._slots + 1)
                     if candidate not in busy_slots
                 )
                 busy_slots.add(slot)
                 action_slot[index] = slot
-                self._notify_dispatch(index, slot)
+                report_slot = MAIN_SLOT if index in self._serial_actions else slot
+                output_slot[index] = report_slot
+                self._notify_dispatch(index, report_slot)
                 if index in self._serial_actions:
                     return self._launch_serial_action(index)
                 return pool.submit(_worker_run, index, _get_project_vars_snapshot())
 
             def on_done(outcome: Outcome) -> None:
                 events.append(("finish", outcome.index))
-                slot = action_slot.pop(outcome.index, None)
+                slot = action_slot.get(outcome.index)
                 if slot is not None:
                     busy_slots.discard(slot)
                 self._merge_project_vars(outcome)
@@ -499,13 +717,19 @@ class SlotExecutor:
         future.set_result(self._execute_in_parent(index))
         return future
 
-    def _execute_in_parent(self, index: int) -> Outcome:
+    def _execute_in_parent(self, index: int, *, capture: bool = True) -> Outcome:
         try:
-            self._context._executor.execute(  # noqa: SLF001
-                self._actions[index],
-                stdout=self._stdout,
-                stderr=self._stderr,
-            )
+            if capture:
+                with _live_slot_output(MAIN_SLOT, self._stdout, self._stderr):
+                    self._context._executor.execute(  # noqa: SLF001
+                        self._actions[index]
+                    )
+            else:
+                self._context._executor.execute(  # noqa: SLF001
+                    self._actions[index],
+                    stdout=self._stdout,
+                    stderr=self._stderr,
+                )
         except Exception as exc:  # noqa: BLE001 - reported like workers
             (self._log_dir / f"{index:04d}.traceback").write_text(
                 traceback.format_exc()
@@ -529,8 +753,8 @@ class SlotExecutor:
         events: list[tuple[str, int]] = []
         for index in range(len(self._actions)):
             events.append(("start", index))
-            self._notify_dispatch(index, 0)
-            outcome = self._execute_in_parent(index)
+            self._notify_dispatch(index, MAIN_SLOT)
+            outcome = self._execute_in_parent(index, capture=False)
             outcomes[index] = outcome
             events.append(("finish", index))
             if not outcome.ok:
@@ -540,7 +764,10 @@ class SlotExecutor:
     def _notify_dispatch(self, index: int, slot: int) -> None:
         """Report that an action is about to be dispatched or executed.
 
-        :param slot: The execution slot occupied by the action.
+        :param slot: The slot reported for the action: worker actions report
+            their slot numbered from 1, and actions executed in the parent
+            process report ``MAIN_SLOT``. A parent-process action still
+            occupies a scheduling lane until it completes.
         """
         if self._on_dispatch is not None:
             self._on_dispatch(index, slot)

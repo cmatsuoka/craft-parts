@@ -472,12 +472,12 @@ class ExecutionContext:
         :param actions: An :class:`Action` object or list of :class:`Action`
            objects specifying steps to execute.
         :param on_dispatch: Called with the position of each action in
-           ``actions`` and the slot number assigned to it when the action
+           ``actions`` and the slot reported for it when the action
            is about to be dispatched for execution, allowing callers to
-           report progress in real time.  The slot is ``None`` only on the
-           serial path (a single action or ``slots <= 1``); in the parallel
-           path every dispatch reports a slot number, including actions run
-           in the parent process.
+           report progress in real time. Worker slots are numbered from 1,
+           actions executed in the parent process report slot 0 (the main
+           slot), and the slot is ``None`` only on the serial path (a
+           single action or ``slots <= 1``).
 
         :raises ParallelActionError: If an action fails.
         :raises ParallelExecutionError: If the action list doesn't match the

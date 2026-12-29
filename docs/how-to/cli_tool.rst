@@ -42,10 +42,13 @@ start after their own stage instead of waiting for every stage, while
 PRIME actions remain chained in plan order. This is experimental; prime
 still reads the shared stage tree and writes the shared prime tree, and
 if a parallel pull fails, an overlay already running in the parent process
-is allowed to finish. In parallel runs, each dispatched action occupies an
-execution slot and is labeled with it, including overlay-touching actions
-executed by the orchestrating process. Captured action output is only
-displayed when verbose output is requested.
+is allowed to finish. In parallel runs, each dispatched action is labeled
+with an execution slot: worker actions report slots numbered from 1, and
+actions executed by the orchestrating process report slot 0. Action output
+is only displayed when verbose output is requested; every output line is
+prefixed with its slot label. Output from parent-process actions is
+streamed live with the prefix applied, while worker output is released in
+plan order.
 
 Slots and the parallel policy can also be requested when executing actions
 through the

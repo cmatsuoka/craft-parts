@@ -327,7 +327,7 @@ def test_cli_parses_parallel_policy(monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     ("slot", "expected"),
-    [(0, "<slot 0>"), (2, "<slot 2>")],
+    [(0, "<slot 0>"), (1, "<slot 1>"), (2, "<slot 2>")],
 )
 def test_dispatch_label(slot: int, expected: str) -> None:
     assert main._format_dispatch_label(slot) == expected

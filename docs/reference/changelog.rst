@@ -57,8 +57,13 @@ New features:
   the general ``--parallel-policy`` CLI argument, allow an aggressive mode
   that only chains overlay-touching actions in plan order and lets each part
   prime after its own stage while still chaining PRIME actions. When multiple
-  slots are used, each action is announced as it's dispatched, labeled with
-  the execution slot it occupies.
+  slots are used, each action is announced as it's dispatched and labeled
+  with its execution slot: worker actions report slots numbered from 1 and
+  actions executed in the parent process report slot ``0``. Captured output
+  lines are prefixed with the same ``<slot N>`` label so consumers can route
+  them to a per-slot display. Output from parent-process actions is streamed
+  live with the prefix applied, while worker output is released in plan
+  order.
 
 Bug fixes:
 
