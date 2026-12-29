@@ -837,6 +837,28 @@ def test_slot_executor_notifies_on_dispatch(tmp_path: Path) -> None:
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
 
 
+def test_slot_executor_reports_completion_before_slot_reuse(tmp_path: Path) -> None:
+    actions = [SimpleNamespace(step=SimpleNamespace(name="BUILD")) for _ in range(2)]
+    events = []
+    result = SlotExecutor(
+        SimpleNamespace(_executor=SimpleNamespace(execute=lambda _action: None)),
+        actions,
+        [set(), {0}],
+        slots=1,
+        log_dir=tmp_path,
+        footprints=_footprints(2),
+        on_dispatch=lambda index, slot: events.append(("start", index, slot)),
+        on_complete=lambda index, slot, ok: events.append(("done", index, slot, ok)),
+    ).run()
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert events == [
+        ("start", 0, 1),
+        ("done", 0, 1, True),
+        ("start", 1, 1),
+        ("done", 1, 1, True),
+    ]
+
+
 def test_slot_executor_reuses_slots_and_reports_serial_actions(
     tmp_path: Path,
 ) -> None:

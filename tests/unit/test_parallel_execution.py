@@ -291,6 +291,32 @@ def test_parallel_execution_forwards_on_dispatch_to_slot_executor(
     assert dispatched == [(0, 0), (1, 1)]
 
 
+def test_parallel_execution_forwards_on_complete_to_slot_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = [_plain_action("a")]
+    captured: dict[str, Any] = {}
+
+    class StubSlotExecutor:
+        def __init__(self, _context, actions, prerequisites, **kwargs):
+            captured["on_complete"] = kwargs["on_complete"]
+
+        def run(self):
+            captured["on_complete"](0, 1, True)
+            return RunResult([Outcome(0, ok=True)], [])
+
+    monkeypatch.setattr("craft_parts.executor.executor.SlotExecutor", StubSlotExecutor)
+    context = _context(tmp_path, plan)
+    completed: list[tuple[int, int | None, bool]] = []
+
+    context.execute(
+        plan,
+        on_complete=lambda index, slot, ok: completed.append((index, slot, ok)),
+    )
+
+    assert completed == [(0, 1, True)]
+
+
 def test_serial_execution_reports_no_slot(tmp_path: Path) -> None:
     plan = [_plain_action("a"), _plain_action("b")]
     context = _context(tmp_path, plan, slots=1)
@@ -301,6 +327,50 @@ def test_serial_execution_reports_no_slot(tmp_path: Path) -> None:
     )
 
     assert dispatched == [(0, None), (1, None)]
+
+
+def test_serial_execution_reports_completion_for_each_action(tmp_path: Path) -> None:
+    plan = [_plain_action("a"), _plain_action("b")]
+    context = _context(tmp_path, plan, slots=1)
+    completed: list[tuple[int, int | None, bool]] = []
+
+    context.execute(
+        plan,
+        on_complete=lambda index, slot, ok: completed.append((index, slot, ok)),
+    )
+
+    assert completed == [(0, None, True), (1, None, True)]
+
+
+def test_serial_callbacks_report_only_actions_actually_executed(tmp_path: Path) -> None:
+    plan = [_plain_action("a"), _plain_action("b"), _plain_action("c")]
+    events = []
+
+    def execute(action, **_kwargs):
+        events.append(("execute", action.label))
+        if action.label == "b":
+            raise RuntimeError("failed")
+
+    context = _context(
+        tmp_path, plan, slots=1, executor=SimpleNamespace(execute=execute)
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        context.execute(
+            plan,
+            on_dispatch=lambda index, slot: events.append(("dispatch", index, slot)),
+            on_complete=lambda index, slot, ok: events.append(
+                ("done", index, slot, ok)
+            ),
+        )
+
+    assert events == [
+        ("dispatch", 0, None),
+        ("execute", "a"),
+        ("done", 0, None, True),
+        ("dispatch", 1, None),
+        ("execute", "b"),
+        ("done", 1, None, False),
+    ]
 
 
 def test_cli_parses_slots(monkeypatch) -> None:

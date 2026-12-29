@@ -466,6 +466,7 @@ class ExecutionContext:
         stdout: Stream = None,
         stderr: Stream = None,
         on_dispatch: Callable[[int, int | None], None] | None = None,
+        on_complete: Callable[[int, int | None, bool], None] | None = None,
     ) -> None:
         """Execute the specified action or list of actions.
 
@@ -478,6 +479,8 @@ class ExecutionContext:
            actions executed in the parent process report slot 0 (the main
            slot), and the slot is ``None`` only on the serial path (a
            single action or ``slots <= 1``).
+        :param on_complete: Called after each action completes with its
+            position, reported slot, and success state as positional arguments.
 
         :raises ParallelActionError: If an action fails.
         :raises ParallelExecutionError: If the action list doesn't match the
@@ -485,11 +488,21 @@ class ExecutionContext:
         :raises InvalidActionException: If the action parameters are invalid.
         """
         if self._slots <= 1 or isinstance(actions, Action):
-            if on_dispatch is not None:
-                count = len(actions) if isinstance(actions, list) else 1
-                for index in range(count):
+            if on_complete is None and on_dispatch is None:
+                self._executor.execute(actions, stdout=stdout, stderr=stderr)
+                return
+            serial_actions = [actions] if isinstance(actions, Action) else actions
+            for index, action in enumerate(serial_actions):
+                if on_dispatch is not None:
                     on_dispatch(index, None)
-            self._executor.execute(actions, stdout=stdout, stderr=stderr)
+                try:
+                    self._executor.execute(action, stdout=stdout, stderr=stderr)
+                except BaseException:
+                    if on_complete is not None:
+                        on_complete(index, None, False)  # noqa: FBT003
+                    raise
+                if on_complete is not None:
+                    on_complete(index, None, True)  # noqa: FBT003
             return
 
         if self._actions is None:
@@ -517,6 +530,7 @@ class ExecutionContext:
             prime_policy=self._prime_policy,
             emit=_stream_emitter(stdout, stderr),
             on_dispatch=on_dispatch,
+            on_complete=on_complete,
             stdout=stdout,
             stderr=stderr,
         ).run()

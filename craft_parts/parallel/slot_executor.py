@@ -520,6 +520,7 @@ class SlotExecutor:
         prime_policy: PrimePolicy | str = PrimePolicy.CONSERVATIVE,
         emit: Callable[[int, str, str], None] | None = None,
         on_dispatch: Callable[[int, int], None] | None = None,
+        on_complete: Callable[[int, int, bool], None] | None = None,
         stdout: Stream = None,
         stderr: Stream = None,
     ) -> None:
@@ -546,10 +547,11 @@ class SlotExecutor:
         self._log_dir = log_dir
         self._emit = emit or self._default_emit
         self._on_dispatch = on_dispatch
+        self._on_complete = on_complete
         self._stdout = stdout
         self._stderr = stderr
 
-    def run(self) -> RunResult:
+    def run(self) -> RunResult:  # noqa: PLR0915
         """Execute the plan and emit captured output in plan order."""
         self._log_dir.mkdir(parents=True, exist_ok=True)
         self._clear_stale_logs()
@@ -634,6 +636,12 @@ class SlotExecutor:
                 if slot is not None:
                     busy_slots.discard(slot)
                 self._merge_project_vars(outcome)
+                if self._on_complete is not None:
+                    self._on_complete(
+                        outcome.index,
+                        output_slot.get(outcome.index, MAIN_SLOT),
+                        outcome.ok,
+                    )
                 emitter.add(outcome)
 
             outcomes = scheduler.run(launch, on_done)
@@ -757,6 +765,8 @@ class SlotExecutor:
             outcome = self._execute_in_parent(index, capture=False)
             outcomes[index] = outcome
             events.append(("finish", index))
+            if self._on_complete is not None:
+                self._on_complete(index, MAIN_SLOT, outcome.ok)
             if not outcome.ok:
                 break
         return RunResult(outcomes, events)
