@@ -30,11 +30,7 @@ import pytest
 from craft_parts import ProjectVar, ProjectVarInfo
 from craft_parts.parallel import scheduler
 from craft_parts.parallel.footprints import Footprint
-from craft_parts.parallel.scheduler import (
-    OrderedEmitter,
-    Outcome,
-    Scheduler,
-)
+from craft_parts.parallel.scheduler import Outcome, Scheduler
 from craft_parts.parallel.slot_executor import SlotExecutor, _mark_slot_output
 
 if TYPE_CHECKING:
@@ -167,33 +163,7 @@ def test_forward_prerequisite_is_rejected() -> None:
         Scheduler([{1}, set()], slots=2)
 
 
-def test_emitter_orders_output(tmp_path: Path) -> None:
-    written = []
-    emitter = OrderedEmitter(
-        4, lambda index, out, err: written.append((index, out, err))
-    )
-    for index in (2, 0, 1, 3):
-        out_path = tmp_path / f"{index}.out"
-        err_path = tmp_path / f"{index}.err"
-        out_path.write_text(f"o{index}")
-        err_path.write_text(f"e{index}")
-        emitter.add(Outcome(index, ok=True, out_path=out_path, err_path=err_path))
-    emitter.close()
-    assert written == [(i, f"o{i}", f"e{i}") for i in range(4)]
-
-
-def test_emitter_stops_at_failure(tmp_path: Path) -> None:
-    written = []
-    emitter = OrderedEmitter(4, lambda index, out, err: written.append(index))
-    emitter.add(Outcome(2, ok=False))
-    emitter.add(Outcome(0, ok=True))
-    emitter.add(Outcome(1, ok=True))
-    emitter.add(Outcome(3, ok=True))
-    emitter.close()
-    assert written == [0, 1, 2]
-
-
-def test_slot_executor_captures_worker_output(tmp_path: Path) -> None:
+def test_slot_executor_streams_worker_output(tmp_path: Path) -> None:
     actions = [
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="first"),
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="second"),
@@ -233,6 +203,123 @@ def test_slot_executor_captures_worker_output(tmp_path: Path) -> None:
     parent_pid = os.getpid()
     for label in ("first", "second"):
         assert int((tmp_path / f"{label}.pid").read_text()) != parent_pid
+
+
+def test_slot_executor_delivers_worker_output_while_action_runs(
+    tmp_path: Path,
+) -> None:
+    ack = tmp_path / "ack"
+    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="live")
+
+    class Executor:
+        def execute(self, _action):
+            os.write(1, b"live\n")
+            deadline = time.monotonic() + 5
+            while not ack.exists():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("output was not delivered live")
+                time.sleep(0.01)
+
+    emitted = []
+
+    def emit(index, out, err):
+        emitted.append((index, out, err))
+        if out:
+            ack.write_text(out)
+
+    result = SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        [action],
+        [set()],
+        slots=1,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(1),
+        emit=emit,
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    assert emitted == [(0, "<slot 1> live\n", "")]
+
+
+def test_carriage_return_progress_is_delivered_before_action_finishes(
+    tmp_path: Path,
+) -> None:
+    ack = tmp_path / "ack"
+    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
+
+    def execute(_action):
+        os.write(1, b"one\r")
+        deadline = time.monotonic() + 5
+        while not ack.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("carriage-return progress was not delivered")
+            time.sleep(0.01)
+        os.write(1, b"\ntwo\rthree\n")
+
+    emitted = []
+
+    def emit(index, out, err):
+        emitted.append((index, out, err))
+        if "one" in out:
+            ack.touch()
+
+    result = SlotExecutor(
+        SimpleNamespace(_executor=SimpleNamespace(execute=execute)),
+        [action],
+        [set()],
+        slots=1,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(1),
+        emit=emit,
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    # "one" is released by the idle flush while the action still runs. The
+    # carriage return stays inside its line, so a redraw stream that keeps
+    # arriving ("two\rthree") is delivered as one line instead of each frame
+    # becoming a permanent prefixed line.
+    assert emitted == [
+        (0, "<slot 1> one\r\n", ""),
+        (0, "<slot 1> \n", ""),
+        (0, "<slot 1> two\rthree\n", ""),
+    ]
+
+
+def test_slot_executor_raises_emit_failure_after_run_completes(
+    tmp_path: Path,
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+    ]
+
+    class Executor:
+        def execute(self, action):
+            # The worker is a forked process: record through the filesystem.
+            (tmp_path / f"{action.label}.ran").touch()
+            os.write(1, f"{action.label}\n".encode())
+
+    def emit(_index, _out, _err):
+        raise RuntimeError("emit failed")
+
+    # A failing emit must not abort the scheduler mid-run: output is dropped
+    # after the first failure, the remaining actions still execute, and the
+    # error is raised once the run finishes.
+    with pytest.raises(RuntimeError, match="emit failed"):
+        SlotExecutor(
+            SimpleNamespace(_executor=Executor()),
+            actions,
+            [set(), {0}],
+            slots=1,
+            log_dir=tmp_path / "logs",
+            footprints=_footprints(2),
+            emit=emit,
+        ).run()
+
+    assert (tmp_path / "a.ran").exists()
+    assert (tmp_path / "b.ran").exists()
 
 
 def test_slot_executor_runs_actions_concurrently(tmp_path: Path) -> None:
@@ -659,6 +746,58 @@ def test_slot_executor_aggressive_overlay_policy_overlaps_with_pull(
     assert slots[1] != slots[2]
 
 
+def test_parent_action_drains_concurrent_worker_output(tmp_path: Path) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="PULL"), label="worker"),
+        SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="parent"),
+    ]
+    started = tmp_path / "parent.started"
+    finished = tmp_path / "worker.finished"
+    delivered = tmp_path / "worker.delivered"
+
+    def wait_for(path):
+        deadline = time.monotonic() + 5
+        while not path.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"timed out waiting for {path.name}")
+            time.sleep(0.01)
+
+    def execute(action, **_kwargs):
+        if action.label == "worker":
+            wait_for(started)
+            for _ in range(1024):
+                os.write(1, b"x" * 1024 + b"\n")
+            wait_for(delivered)
+            finished.touch()
+        else:
+            started.touch()
+            wait_for(finished)
+
+    emitted = []
+
+    def emit(index, out, err):
+        emitted.append((index, out, err))
+        delivered.touch()
+
+    result = SlotExecutor(
+        SimpleNamespace(_executor=SimpleNamespace(execute=execute)),
+        actions,
+        [set(), set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(2),
+        overlay_policy="aggressive",
+        emit=emit,
+    ).run()
+
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    assert len(emitted) == 1024
+    assert all(
+        index == 0 and out.startswith("<slot 1> ") and not err
+        for index, out, err in emitted
+    )
+
+
 def test_slot_executor_serializes_rerun_actions(tmp_path: Path) -> None:
     action = SimpleNamespace(
         part_name="plain",
@@ -859,6 +998,54 @@ def test_slot_executor_reports_completion_before_slot_reuse(tmp_path: Path) -> N
     ]
 
 
+@pytest.mark.parametrize("parent", [False, True])
+def test_slot_output_drained_before_completion_and_reuse(
+    tmp_path: Path, parent: bool
+) -> None:
+    actions = [
+        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label=label)
+        for label in ("first", "second")
+    ]
+    events = []
+
+    def execute(action, **streams):
+        os.write(streams.get("stdout", 1), f"{action.label} out\n".encode())
+        # A partial line is emitted only when the pipe pump shuts down.
+        os.write(streams.get("stderr", 2), f"{action.label} tail".encode())
+
+    footprints = [
+        Footprint(reads=frozenset(), writes=frozenset({"overlay"} if parent else ()))
+        for _ in actions
+    ]
+    result = SlotExecutor(
+        SimpleNamespace(_executor=SimpleNamespace(execute=execute)),
+        actions,
+        [set(), {0}],
+        slots=1,
+        log_dir=tmp_path,
+        footprints=footprints,
+        on_dispatch=lambda index, slot: events.append(("start", index, slot)),
+        on_complete=lambda index, slot, ok: events.append(("done", index, slot, ok)),
+        emit=lambda index, out, err: events.append(("output", index, out, err)),
+    ).run()
+
+    assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
+    slot = 0 if parent else 1
+    for index, label in enumerate(("first", "second")):
+        start = events.index(("start", index, slot))
+        done = events.index(("done", index, slot, True))
+        output = [event for event in events[start + 1 : done] if event[0] == "output"]
+        assert sorted(output) == sorted(
+            [
+                ("output", index, f"<slot {slot}> {label} out\n", ""),
+                ("output", index, "", f"<slot {slot}> {label} tail\n"),
+            ]
+        )
+        if index:
+            assert events.index(("done", 0, slot, True)) < start
+    assert len(events) == 8
+
+
 def test_slot_executor_reuses_slots_and_reports_serial_actions(
     tmp_path: Path,
 ) -> None:
@@ -974,7 +1161,7 @@ def test_slot_executor_allows_plain_part_action(tmp_path: Path) -> None:
 
 
 def test_slot_executor_parent_action_output_is_live_and_prefixed(
-    capfd, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     action = SimpleNamespace(
         part_name="plain",
@@ -983,13 +1170,9 @@ def test_slot_executor_parent_action_output_is_live_and_prefixed(
     )
     emitted = []
 
-    def execute(_value, **_kwargs):
-        # Stream-routed output, raw file descriptor output, and output
-        # without a trailing newline must all arrive prefixed and
-        # line-terminated, live rather than buffered into the emitter.
-        print("parent out", flush=True)
-        os.write(1, b"partial")
-        os.write(2, b"parent err\n")
+    def execute(_value, *, stdout, stderr):
+        os.write(stdout, b"parent out\npartial")
+        os.write(stderr, b"parent err\n")
 
     context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
     result = SlotExecutor(
@@ -1006,11 +1189,44 @@ def test_slot_executor_parent_action_output_is_live_and_prefixed(
 
     assert result.outcomes[0] is not None
     assert result.outcomes[0].ok
-    assert result.outcomes[0].out_path is None
-    captured = capfd.readouterr()
-    assert captured.out == "<slot 0> parent out\n<slot 0> partial\n"
-    assert captured.err == "<slot 0> parent err\n"
-    assert emitted == [(0, "", "")]
+    assert sorted(emitted) == sorted(
+        [
+            (0, "<slot 0> parent out\n", ""),
+            (0, "<slot 0> partial\n", ""),
+            (0, "", "<slot 0> parent err\n"),
+        ]
+    )
+
+
+def test_slot_executor_captures_parent_in_process_output(tmp_path: Path) -> None:
+    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
+    emitted = []
+
+    def execute(_value, **_kwargs):
+        sys.stdout.write("stream line\n")
+        sys.stdout.flush()
+        print("print line", flush=True)
+        os.write(2, b"fd line\n")
+
+    context = SimpleNamespace(_executor=SimpleNamespace(execute=execute))
+    result = SlotExecutor(
+        context,
+        [action],
+        [set()],
+        slots=2,
+        log_dir=tmp_path,
+        footprints=[Footprint(reads=frozenset(), writes=frozenset({"overlay"}))],
+        emit=lambda index, out, err: emitted.append((index, out, err)),
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    # In-process output (stream writes, print) issued by a parent-process
+    # action is captured and prefixed like worker output, not left raw on the
+    # terminal.
+    assert (0, "<slot 0> stream line\n", "") in emitted
+    assert (0, "<slot 0> print line\n", "") in emitted
+    assert (0, "", "<slot 0> fd line\n") in emitted
 
 
 def test_slot_executor_serial_fallback_forwards_streams(
@@ -1069,24 +1285,6 @@ def test_slot_executor_clears_stale_logs(tmp_path: Path) -> None:
 
     assert result.failure_index == 0
     assert not (logs / "0001.traceback").exists()
-
-
-def test_emitter_ignores_missing_output_files(tmp_path: Path) -> None:
-    written = []
-    emitter = OrderedEmitter(
-        1, lambda index, out, err: written.append((index, out, err))
-    )
-    emitter.add(
-        Outcome(
-            0,
-            ok=True,
-            out_path=tmp_path / "missing.out",
-            err_path=tmp_path / "missing.err",
-        )
-    )
-    emitter.close()
-
-    assert written == [(0, "", "")]
 
 
 def _stage_package_pull_action(

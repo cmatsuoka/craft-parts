@@ -28,7 +28,7 @@ with the ``--slots`` argument::
 
   $ python3 -mcraft_parts --slots 4 build
 
-Action output is still reported in plan order, and a failing action
+Action output is streamed live as it arrives, and a failing action
 stops the remaining actions and terminates the run with an error.
 Actions that touch overlay mounts run serially in the parent process.
 By default they act as barriers between the parallel actions around them:
@@ -46,9 +46,13 @@ is allowed to finish. In parallel runs, each dispatched action is labeled
 with an execution slot: worker actions report slots numbered from 1, and
 actions executed by the orchestrating process report slot 0. Action output
 is only displayed when verbose output is requested; every output line is
-prefixed with its slot label. Output from parent-process actions is
-streamed live with the prefix applied, while worker output is released in
-plan order.
+prefixed with its slot label. Output from both workers and the parent
+process, including logging and ``print()`` output issued by a
+parent-process action, is streamed live as it arrives, and it is drained
+before an action is reported complete and its slot can be reused. A line
+that is not newline-terminated is released after a short pause in output,
+while carriage-return progress redraws that keep arriving stay on a single
+line.
 
 Slots and the parallel policy can also be requested when executing actions
 through the

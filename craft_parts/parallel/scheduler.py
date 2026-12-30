@@ -24,11 +24,10 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
-    from pathlib import Path
 
     from craft_parts.infos import ProjectVarInfo
 
-__all__ = ["OrderedEmitter", "Outcome", "RunResult", "Scheduler"]
+__all__ = ["Outcome", "RunResult", "Scheduler"]
 
 
 @dataclass(frozen=True)
@@ -39,8 +38,6 @@ class Outcome:
     ok: bool
     error_type: str | None = None
     error_message: str | None = None
-    out_path: Path | None = None
-    err_path: Path | None = None
     project_vars: ProjectVarInfo | None = None
 
 
@@ -72,12 +69,20 @@ class Scheduler:
         self._policy = policy
         self._priority = priority
 
-    def run(
+    def run(  # noqa: PLR0912
         self,
         launch: Callable[[int], Future[Outcome]],
         on_done: Callable[[Outcome], None] | None = None,
+        *,
+        poll: Callable[[], None] | None = None,
+        poll_interval: float = 0.05,
     ) -> list[Outcome | None]:
-        """Run the plan and return outcomes aligned with plan indices."""
+        """Run the plan and return outcomes aligned with plan indices.
+
+        When ``poll`` is provided it is called while waiting for running
+        actions, allowing the caller to drain live output channels without
+        waiting for an action to finish.
+        """
         n = len(self._prerequisites)
         pending = set(range(n))
         running: dict[Future[Outcome], int] = {}
@@ -86,6 +91,8 @@ class Scheduler:
         outcomes: list[Outcome | None] = [None] * n
 
         while pending or running:
+            if poll is not None:
+                poll()
             candidates = [
                 i for i in pending if i < limit and self._prerequisites[i] <= done
             ]
@@ -116,7 +123,17 @@ class Scheduler:
             if not running:
                 break
 
-            finished, _ = wait(list(running), return_when=FIRST_COMPLETED)
+            if poll is None:
+                finished, _ = wait(list(running), return_when=FIRST_COMPLETED)
+            else:
+                finished, _ = wait(
+                    list(running),
+                    timeout=poll_interval,
+                    return_when=FIRST_COMPLETED,
+                )
+                poll()
+                if not finished:
+                    continue
             for future in finished:
                 index = running.pop(future)
                 try:
@@ -139,54 +156,10 @@ class Scheduler:
         return outcomes
 
 
-class OrderedEmitter:
-    """Release captured action output in plan order."""
-
-    def __init__(self, count: int, write: Callable[[int, str, str], None]) -> None:
-        self._count = count
-        self._write = write
-        self._stop_after = count - 1
-        self._ready: dict[int, Outcome] = {}
-        self._next = 0
-
-    @property
-    def emitted(self) -> int:
-        """Return the number of actions released so far."""
-        return self._next
-
-    def add(self, outcome: Outcome) -> None:
-        """Buffer an outcome and release every now-contiguous result."""
-        if not outcome.ok:
-            self._stop_after = min(self._stop_after, outcome.index)
-        self._ready[outcome.index] = outcome
-        self._flush()
-
-    def _flush(self) -> None:
-        while self._next <= self._stop_after and self._next in self._ready:
-            outcome = self._ready.pop(self._next)
-            self._write(self._next, _read(outcome.out_path), _read(outcome.err_path))
-            self._next += 1
-
-    def close(self) -> None:
-        """Assert that every outcome up to the failure cutoff was emitted."""
-        self._flush()
-        if self._next <= self._stop_after:
-            raise AssertionError(
-                f"output for action {self._next} was never emitted "
-                f"(stop_after={self._stop_after}, count={self._count})"
-            )
-
-
 def _failed(future: Future[Outcome]) -> bool:
     if future.exception() is not None:
         return True
     return not future.result().ok
-
-
-def _read(path: Path | None) -> str:
-    if path is None or not path.is_file():
-        return ""
-    return path.read_text(errors="replace")
 
 
 @dataclass

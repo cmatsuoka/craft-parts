@@ -49,21 +49,28 @@ New features:
 
 - Lifecycle actions can now be executed in parallel with the new ``--slots``
   command-line argument and the ``slots`` keyword argument of
-  ``LifecycleManager.action_executor()``. Action output is reported in plan
-  order, a failing action stops the run with an error, and overlay-touching
-  actions run serially in the parent process. By default they act as global
-  barriers; the new ``OverlayPolicy`` and ``PrimePolicy`` controls, exposed
-  as separate ``overlay_policy`` and ``prime_policy`` keyword arguments and
-  the general ``--parallel-policy`` CLI argument, allow an aggressive mode
-  that only chains overlay-touching actions in plan order and lets each part
-  prime after its own stage while still chaining PRIME actions. When multiple
-  slots are used, each action is announced as it's dispatched and labeled
-  with its execution slot: worker actions report slots numbered from 1 and
-  actions executed in the parent process report slot ``0``. Captured output
-  lines are prefixed with the same ``<slot N>`` label so consumers can route
-  them to a per-slot display. Output from parent-process actions is streamed
-  live with the prefix applied, while worker output is released in plan
-  order.
+  ``LifecycleManager.action_executor()``. A failing action stops the run with
+  an error, and overlay-touching actions run serially in the parent process.
+  By default they act as global barriers; the new ``OverlayPolicy`` and
+  ``PrimePolicy`` controls, exposed as separate ``overlay_policy`` and
+  ``prime_policy`` keyword arguments and the general ``--parallel-policy`` CLI
+  argument, allow an aggressive mode that only chains overlay-touching actions
+  in plan order and lets each part prime after its own stage while still
+  chaining PRIME actions. When multiple slots are used, each action is
+  announced as it's dispatched and labeled with its execution slot: worker
+  actions report slots numbered from 1 and actions executed in the parent
+  process report slot ``0``. Action output is streamed live from workers
+  through a pipe-backed message channel instead of being captured to files and
+  replayed in plan order. Output issued in the parent process during a
+  parent-process action, including logging and ``print()`` output, is captured
+  and prefixed as well. Each output line is prefixed with ``<slot N>``. Output
+  is drained before the action is reported complete and its slot can be
+  reused. A line that is not newline-terminated is released after a short
+  pause in output, while carriage-return progress redraws that keep arriving
+  stay on a single line. If the ``emit`` callback raises, output is dropped
+  after the first failure and the error is raised once the run finishes,
+  instead of aborting the run mid-flight.
+  The ``.parallel-logs`` directory now only retains failure tracebacks.
 
 Bug fixes:
 
