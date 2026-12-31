@@ -56,7 +56,10 @@ New features:
   ``prime_policy`` keyword arguments and the general ``--parallel-policy`` CLI
   argument, allow an aggressive mode that only chains overlay-touching actions
   in plan order and lets each part prime after its own stage while still
-  chaining PRIME actions. When multiple slots are used, each action is
+  chaining PRIME actions. Aggressive prime scheduling relaxes stage barriers
+  before projecting the plan onto the executed subset, so omitted skip actions
+  do not reintroduce unrelated stage dependencies. Project-variable conflicts
+  and prime cleanup remain ordered. When multiple slots are used, each action is
   announced as it's dispatched and labeled with its execution slot: worker
   actions report slots numbered from 1 and actions executed in the parent
   process report slot ``0``. Action output is streamed live from workers

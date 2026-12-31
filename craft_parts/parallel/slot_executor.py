@@ -124,6 +124,55 @@ _WORKER_LOG_DIR: Path | None = None
 _WORKER_OUTPUT_QUEUE: Any = None
 
 
+def _apply_aggressive_prime_policy(
+    actions: Sequence[object], prerequisites: list[set[int]], footprints: Sequence[Any]
+) -> None:
+    """Relax cross-part stage barriers before projecting a plan to a subset."""
+    prime_indices = [
+        index
+        for index, action in enumerate(actions)
+        if getattr(getattr(action, "step", None), "name", None) == "PRIME"
+    ]
+    for index in prime_indices:
+        part_name = getattr(actions[index], "part_name", None)
+        prerequisites[index] = {
+            prereq
+            for prereq in prerequisites[index]
+            if not (
+                getattr(getattr(actions[prereq], "step", None), "name", None)
+                in {"STAGE", "PRIME"}
+                and getattr(actions[prereq], "part_name", None) != part_name
+            )
+        }
+        # A later STAGE SKIP need not depend on the earlier STAGE RUN.
+        prerequisites[index].update(
+            earlier
+            for earlier, action in enumerate(actions[:index])
+            if getattr(action, "part_name", None) == part_name
+            and getattr(getattr(action, "step", None), "name", None) == "STAGE"
+        )
+        # Relax only the shared-stage barrier, not other conflicts that happen
+        # to connect the same actions (notably project variables). A stage
+        # RERUN also cleans prime and must not overlap a prime action.
+        current = footprints[index]
+        for earlier in range(index):
+            previous = footprints[earlier]
+            conflicts = (previous.writes & (current.reads | current.writes)) | (
+                previous.reads & current.writes
+            )
+            conflicts -= {"stage", "prime"}
+            if conflicts or (
+                getattr(getattr(actions[earlier], "step", None), "name", None)
+                == "STAGE"
+                and "prime" in previous.writes
+                and "prime" in (current.reads | current.writes)
+            ):
+                prerequisites[index].add(earlier)
+
+    for previous, index in zip(prime_indices, prime_indices[1:]):
+        prerequisites[index].add(previous)
+
+
 def _stream_fileno(stream: Stream) -> int | None:
     """Return the writable descriptor a stream goes to, if it has one."""
     if isinstance(stream, int):
@@ -574,6 +623,7 @@ class SlotExecutor:
         on_complete: Callable[[int, int, bool], None] | None = None,
         stdout: Stream = None,
         stderr: Stream = None,
+        prime_prerequisites_applied: bool = False,
     ) -> None:
         if len(actions) != len(prerequisites):
             raise ValueError("actions and prerequisites must have the same length")
@@ -595,6 +645,8 @@ class SlotExecutor:
         self._policy = policy
         self._overlay_policy = OverlayPolicy.parse(overlay_policy)
         self._prime_policy = PrimePolicy.parse(prime_policy)
+        self._prime_prerequisites_applied = prime_prerequisites_applied
+        self._footprints = list(footprints)
         self._log_dir = log_dir
         self._emit = emit or self._default_emit
         self._on_dispatch = on_dispatch
@@ -775,7 +827,10 @@ class SlotExecutor:
     def _effective_prerequisites(self) -> list[frozenset[int]]:
         """Apply the overlay and prime scheduling policies to prerequisites."""
         prerequisites = [set(p) for p in self._prerequisites]
-        if self._prime_policy is PrimePolicy.AGGRESSIVE:
+        if (
+            self._prime_policy is PrimePolicy.AGGRESSIVE
+            and not self._prime_prerequisites_applied
+        ):
             self._apply_aggressive_prime_policy(prerequisites)
         if self._overlay_policy is OverlayPolicy.CONSERVATIVE:
             for index in self._serial_actions:
@@ -793,31 +848,7 @@ class SlotExecutor:
 
     def _apply_aggressive_prime_policy(self, prerequisites: list[set[int]]) -> None:
         """Let each PRIME depend on its own STAGE and chain PRIME actions."""
-        prime_indices = [
-            index
-            for index, action in enumerate(self._actions)
-            if getattr(getattr(action, "step", None), "name", None) == "PRIME"
-        ]
-        for index in prime_indices:
-            part_name = getattr(self._actions[index], "part_name", None)
-            prerequisites[index] = {
-                prereq
-                for prereq in prerequisites[index]
-                if not (
-                    prereq < len(self._actions)
-                    and getattr(
-                        getattr(self._actions[prereq], "step", None), "name", None
-                    )
-                    in {"STAGE", "PRIME"}
-                    and getattr(self._actions[prereq], "part_name", None) != part_name
-                )
-            }
-
-        previous: int | None = None
-        for index in prime_indices:
-            if previous is not None:
-                prerequisites[index].add(previous)
-            previous = index
+        _apply_aggressive_prime_policy(self._actions, prerequisites, self._footprints)
 
     def _scheduler_priority(self) -> Callable[[int], int] | None:
         if self._prime_policy is not PrimePolicy.AGGRESSIVE:

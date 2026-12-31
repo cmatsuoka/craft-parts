@@ -19,11 +19,12 @@
 from __future__ import annotations
 
 import multiprocessing
+import time
 from typing import TYPE_CHECKING
 
 import craft_parts
 import pytest
-from craft_parts import ProjectVar, ProjectVarInfo, Step
+from craft_parts import ActionType, ProjectVar, ProjectVarInfo, Step
 from craft_parts.parallel.slot_executor import SlotExecutor
 
 if TYPE_CHECKING:
@@ -167,6 +168,112 @@ def test_parallel_lifecycle_with_aggressive_prime_policy_matches_serial(
     assert parallel_tree == serial_tree
     assert parallel_result is not None
     assert parallel_result.max_concurrent > 1
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="parallel lifecycle execution requires fork",
+)
+@pytest.mark.parametrize("include_skips", [False, True])
+def test_aggressive_prime_does_not_wait_for_unrelated_build(
+    tmp_path: Path, include_skips: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parts = {
+        "parts": {
+            "alpha": {"plugin": "nil", "after": ["beta"]},
+            "beta": {"plugin": "nil"},
+            "gamma": {"plugin": "nil"},
+        }
+    }
+    lifecycle = craft_parts.LifecycleManager(
+        parts,
+        application_name="prime_overlap",
+        cache_dir=tmp_path / "cache",
+        work_dir=tmp_path / "work",
+    )
+    plan = lifecycle.plan(Step.PRIME)
+    actions = [
+        action
+        for action in plan
+        if include_skips or action.action_type != ActionType.SKIP
+    ]
+    prime_started = tmp_path / "prime-started"
+    stage_finished = tmp_path / "stage-finished"
+    build_finished = tmp_path / "build-finished"
+
+    def execute(action, **_kwargs):
+        if action.part_name == "beta" and action.step == Step.STAGE:
+            if action.action_type != ActionType.SKIP:
+                stage_finished.touch()
+        elif action.part_name == "alpha" and action.step == Step.BUILD:
+            deadline = time.monotonic() + 2
+            while not prime_started.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not prime_started.exists():
+                raise RuntimeError("prime waited for unrelated build")
+            build_finished.touch()
+        elif action.part_name == "beta" and action.step == Step.PRIME:
+            assert stage_finished.exists()
+            assert not build_finished.exists()
+            prime_started.touch()
+
+    with lifecycle.action_executor(
+        slots=3, overlay_policy="aggressive", prime_policy="aggressive"
+    ) as context:
+        monkeypatch.setattr(context._executor, "execute", execute)
+        context.execute(actions)
+
+    assert prime_started.exists()
+    assert build_finished.exists()
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="parallel lifecycle execution requires fork",
+)
+def test_aggressive_prime_overlaps_real_stage(tmp_path: Path) -> None:
+    prime_started = tmp_path / "prime-started"
+    stage_finished = tmp_path / "stage-finished"
+    parts = {
+        "parts": {
+            "alpha": {
+                "plugin": "nil",
+                "after": ["beta"],
+                "override-stage": (
+                    f"for i in $(seq 1 200); do test -e '{prime_started}' && break; "
+                    "sleep 0.05; done\n"
+                    f"test -e '{prime_started}'\ncraftctl default\n"
+                ),
+            },
+            "beta": {
+                "plugin": "nil",
+                "override-build": (
+                    'mkdir -p "$CRAFT_PART_INSTALL"\n'
+                    'printf beta > "$CRAFT_PART_INSTALL/beta-file"\n'
+                ),
+                "override-stage": f"craftctl default\ntouch '{stage_finished}'\n",
+                "override-prime": (
+                    f"test -e '{stage_finished}'\n"
+                    f"touch '{prime_started}'\ncraftctl default\n"
+                ),
+            },
+        }
+    }
+    work_dir = tmp_path / "work"
+    lifecycle = craft_parts.LifecycleManager(
+        parts,
+        application_name="prime_real_overlap",
+        cache_dir=tmp_path / "cache",
+        work_dir=work_dir,
+    )
+    actions = lifecycle.plan(Step.PRIME)
+    with lifecycle.action_executor(
+        slots=3, overlay_policy="aggressive", prime_policy="aggressive"
+    ) as context:
+        context.execute(actions)
+
+    assert prime_started.exists()
+    assert (work_dir / "prime" / "beta-file").read_text() == "beta"
 
 
 @pytest.mark.skipif(

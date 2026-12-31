@@ -38,8 +38,11 @@ enable it for both overlay and prime scheduling. In aggressive mode,
 overlay-touching actions are only serialized in plan order, so a part's
 overlay can start after its own pull and the earlier overlay layers ran,
 without waiting for unrelated pulls or builds. Prime actions can also
-start after their own stage instead of waiting for every stage, while
-PRIME actions remain chained in plan order. This is experimental; prime
+start after their own stage instead of waiting for every stage, including
+when skipped actions are omitted from execution. PRIME actions remain
+chained in plan order, and other dependencies, such as project-variable
+conflicts and prime cleanup, still apply. A free slot is also required.
+This is experimental; prime
 still reads the shared stage tree and writes the shared prime tree, and
 if a parallel pull fails, an overlay already running in the parent process
 is allowed to finish. In parallel runs, each dispatched action is labeled

@@ -33,7 +33,10 @@ from craft_parts.infos import PartInfo, ProjectInfo, StepInfo
 from craft_parts.overlays import LayerHash, OverlayManager
 from craft_parts.packages import chisel
 from craft_parts.parallel import OverlayPolicy, PrimePolicy
-from craft_parts.parallel.slot_executor import SlotExecutor
+from craft_parts.parallel.slot_executor import (
+    SlotExecutor,
+    _apply_aggressive_prime_policy,
+)
 from craft_parts.parts import Part, sort_parts
 from craft_parts.steps import Step
 from craft_parts.utils import os_utils
@@ -519,15 +522,21 @@ class ExecutionContext:
         log_dir = (
             self._executor._project_info.dirs.work_dir / ".parallel-logs"  # noqa: SLF001
         )
+        prerequisites = [set(items) for items in self._prerequisites]
+        if self._prime_policy is PrimePolicy.AGGRESSIVE:
+            _apply_aggressive_prime_policy(
+                self._actions, prerequisites, self._footprints
+            )
         result = SlotExecutor(
             self,
             actions,
-            _subset_prerequisites(self._prerequisites, indices),
+            _subset_prerequisites([frozenset(p) for p in prerequisites], indices),
             slots=self._slots,
             log_dir=log_dir,
             footprints=[self._footprints[i] for i in indices],
             overlay_policy=self._overlay_policy,
             prime_policy=self._prime_policy,
+            prime_prerequisites_applied=self._prime_policy is PrimePolicy.AGGRESSIVE,
             emit=_stream_emitter(stdout, stderr),
             on_dispatch=on_dispatch,
             on_complete=on_complete,

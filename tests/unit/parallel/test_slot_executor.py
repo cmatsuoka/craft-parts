@@ -598,6 +598,38 @@ def test_slot_executor_rejects_unknown_prime_policy(tmp_path: Path) -> None:
         )
 
 
+def test_aggressive_prime_preserves_non_stage_conflicts_and_duplicate_stages(
+    tmp_path: Path,
+) -> None:
+    actions = [
+        SimpleNamespace(part_name="a", step=SimpleNamespace(name="STAGE")),
+        SimpleNamespace(part_name="b", step=SimpleNamespace(name="STAGE")),
+        SimpleNamespace(part_name="c", step=SimpleNamespace(name="STAGE")),
+        SimpleNamespace(part_name="a", step=SimpleNamespace(name="STAGE")),
+        SimpleNamespace(part_name="a", step=SimpleNamespace(name="PRIME")),
+    ]
+    footprints = [
+        Footprint(frozenset(), frozenset({"stage"})),
+        Footprint(frozenset(), frozenset({"stage", "project-vars"})),
+        Footprint(frozenset(), frozenset({"stage", "prime"})),
+        Footprint(frozenset(), frozenset()),  # duplicate STAGE SKIP
+        Footprint(frozenset({"stage", "project-vars"}), frozenset({"prime"})),
+    ]
+    executor = SlotExecutor(
+        SimpleNamespace(_executor=SimpleNamespace()),
+        actions,
+        [set(), {0}, {1}, set(), {2, 3}],
+        slots=2,
+        log_dir=tmp_path,
+        footprints=footprints,
+        overlay_policy="aggressive",
+        prime_policy="aggressive",
+    )
+
+    # Keep both stages of a, b's variable write, and c's prime cleanup.
+    assert executor._effective_prerequisites()[4] == frozenset({0, 1, 2, 3})
+
+
 def test_slot_executor_aggressive_prime_policy_primes_after_own_stage(
     tmp_path: Path,
 ) -> None:
