@@ -439,24 +439,85 @@ def test_slot_executor_serializes_overlay_touching_actions(
     assert result.max_concurrent == 1
 
 
-@pytest.mark.parametrize("serial_source", ["step", "footprint"])
-def test_slot_executor_partitions_overlay_actions(
-    tmp_path: Path, serial_source: str
+def test_slot_executor_runs_plain_stage_action_in_worker(tmp_path: Path) -> None:
+    # Stage footprints read "overlay" so stage is ordered after overlay
+    # actions, but that ordering hint must not pin stage actions of plain
+    # parts to the parent process.
+    action = SimpleNamespace(
+        part_name="plain",
+        step=SimpleNamespace(name="STAGE"),
+    )
+    executed = []
+    dispatched: list[tuple[int, int | None]] = []
+
+    class Executor:
+        _part_list = [_part("plain")]
+
+        def execute(self, value, **_kwargs):
+            executed.append(value)
+
+    result = SlotExecutor(
+        SimpleNamespace(_executor=Executor()),
+        [action],
+        [set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=[
+            Footprint(
+                reads=frozenset({"overlay", "install:plain", "stage"}),
+                writes=frozenset({"stage"}),
+            )
+        ],
+        on_dispatch=lambda index, slot: dispatched.append((index, slot)),
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    assert executed == []  # executed in the worker process, not the parent
+    assert dispatched == [(0, 1)]
+
+
+def test_slot_executor_runs_overlay_part_stage_action_in_parent(
+    tmp_path: Path,
 ) -> None:
+    action = SimpleNamespace(
+        part_name="overlay",
+        step=SimpleNamespace(name="STAGE"),
+    )
+    executed = []
+    dispatched: list[tuple[int, int | None]] = []
+
+    context = SimpleNamespace(
+        _executor=SimpleNamespace(
+            _part_list=[_part("overlay", has_overlay=True)],
+            execute=lambda value, **_kwargs: executed.append(value),
+        )
+    )
+    result = SlotExecutor(
+        context,
+        [action],
+        [set()],
+        slots=2,
+        log_dir=tmp_path / "logs",
+        footprints=_footprints(1),
+        on_dispatch=lambda index, slot: dispatched.append((index, slot)),
+    ).run()
+
+    assert result.outcomes[0] is not None
+    assert result.outcomes[0].ok
+    assert executed == [action]  # executed in the parent process
+    assert dispatched == [(0, 0)]
+
+
+def test_slot_executor_partitions_overlay_actions(tmp_path: Path) -> None:
     actions = [
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
-        (
-            SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="overlay")
-            if serial_source == "step"
-            else SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="overlay")
-        ),
+        SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="overlay"),
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="c"),
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="d"),
     ]
     footprints = _footprints(len(actions))
-    if serial_source == "footprint":
-        footprints[2] = Footprint(reads=frozenset(), writes=frozenset({"overlay"}))
     parent_pid = os.getpid()
 
     def execute(action, **_kwargs):
@@ -673,10 +734,10 @@ def test_slot_executor_aggressive_prime_policy_primes_after_own_stage(
 
     def execute(action, **_kwargs):
         if action.label == "stage-a":
-            assert os.getpid() == parent_pid
+            assert os.getpid() != parent_pid
             (tmp_path / "stage-a.done").write_text("done")
         elif action.label == "stage-b":
-            assert os.getpid() == parent_pid
+            assert os.getpid() != parent_pid
             assert (tmp_path / "stage-a.done").exists()
             wait_for(tmp_path / "prime-a.started")
             (tmp_path / "stage-b.done").write_text("done")
@@ -708,10 +769,7 @@ def test_slot_executor_aggressive_prime_policy_primes_after_own_stage(
     assert all(outcome is not None and outcome.ok for outcome in result.outcomes)
     assert (tmp_path / "prime-b.done").exists()
     assert sorted(index for index, _slot in dispatched) == list(range(len(actions)))
-    assert all(
-        slot is not None and (slot == 0 or 1 <= slot <= 2)
-        for _index, slot in dispatched
-    )
+    assert all(slot is not None and 1 <= slot <= 2 for _index, slot in dispatched)
 
 
 def test_slot_executor_aggressive_overlay_policy_overlaps_with_pull(
@@ -1034,10 +1092,8 @@ def test_slot_executor_reports_completion_before_slot_reuse(tmp_path: Path) -> N
 def test_slot_output_drained_before_completion_and_reuse(
     tmp_path: Path, parent: bool
 ) -> None:
-    actions = [
-        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label=label)
-        for label in ("first", "second")
-    ]
+    step = SimpleNamespace(name="OVERLAY" if parent else "BUILD")
+    actions = [SimpleNamespace(step=step, label=label) for label in ("first", "second")]
     events = []
 
     def execute(action, **streams):
@@ -1045,17 +1101,13 @@ def test_slot_output_drained_before_completion_and_reuse(
         # A partial line is emitted only when the pipe pump shuts down.
         os.write(streams.get("stderr", 2), f"{action.label} tail".encode())
 
-    footprints = [
-        Footprint(reads=frozenset(), writes=frozenset({"overlay"} if parent else ()))
-        for _ in actions
-    ]
     result = SlotExecutor(
         SimpleNamespace(_executor=SimpleNamespace(execute=execute)),
         actions,
         [set(), {0}],
         slots=1,
         log_dir=tmp_path,
-        footprints=footprints,
+        footprints=_footprints(2),
         on_dispatch=lambda index, slot: events.append(("start", index, slot)),
         on_complete=lambda index, slot, ok: events.append(("done", index, slot, ok)),
         emit=lambda index, out, err: events.append(("output", index, out, err)),
@@ -1083,7 +1135,7 @@ def test_slot_executor_reuses_slots_and_reports_serial_actions(
 ) -> None:
     actions = [
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="a"),
-        SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="b"),
+        SimpleNamespace(step=SimpleNamespace(name="OVERLAY"), label="b"),
         SimpleNamespace(step=SimpleNamespace(name="BUILD"), label="c"),
     ]
     dispatched: list[tuple[int, int | None]] = []
@@ -1097,11 +1149,7 @@ def test_slot_executor_reuses_slots_and_reports_serial_actions(
         [set(), {0}, set()],
         slots=2,
         log_dir=tmp_path / "logs",
-        footprints=[
-            Footprint(reads=frozenset(), writes=frozenset()),
-            Footprint(reads=frozenset(), writes=frozenset({"overlay"})),
-            Footprint(reads=frozenset(), writes=frozenset()),
-        ],
+        footprints=_footprints(3),
         on_dispatch=lambda index, slot: dispatched.append((index, slot)),
     ).run()
 
@@ -1197,7 +1245,7 @@ def test_slot_executor_parent_action_output_is_live_and_prefixed(
 ) -> None:
     action = SimpleNamespace(
         part_name="plain",
-        step=SimpleNamespace(name="BUILD"),
+        step=SimpleNamespace(name="OVERLAY"),
         action_type=SimpleNamespace(name="RUN"),
     )
     emitted = []
@@ -1213,7 +1261,7 @@ def test_slot_executor_parent_action_output_is_live_and_prefixed(
         [set()],
         slots=2,
         log_dir=tmp_path,
-        footprints=[Footprint(reads=frozenset(), writes=frozenset({"overlay"}))],
+        footprints=_footprints(1),
         stdout=sys.stdout,
         stderr=sys.stderr,
         emit=lambda index, out, err: emitted.append((index, out, err)),
@@ -1231,7 +1279,7 @@ def test_slot_executor_parent_action_output_is_live_and_prefixed(
 
 
 def test_slot_executor_captures_parent_in_process_output(tmp_path: Path) -> None:
-    action = SimpleNamespace(step=SimpleNamespace(name="BUILD"))
+    action = SimpleNamespace(step=SimpleNamespace(name="OVERLAY"))
     emitted = []
 
     def execute(_value, **_kwargs):
@@ -1247,7 +1295,7 @@ def test_slot_executor_captures_parent_in_process_output(tmp_path: Path) -> None
         [set()],
         slots=2,
         log_dir=tmp_path,
-        footprints=[Footprint(reads=frozenset(), writes=frozenset({"overlay"}))],
+        footprints=_footprints(1),
         emit=lambda index, out, err: emitted.append((index, out, err)),
     ).run()
 

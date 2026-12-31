@@ -630,13 +630,14 @@ class SlotExecutor:
         if len(footprints) != len(actions):
             raise ValueError("footprints and actions must have the same length")
         part_list = _get_part_list(execution_context)
+        # Placement follows the runtime overlay-touching rule only: footprints
+        # over-approximate (every STAGE footprint reads "overlay" so stage is
+        # ordered after overlay actions), so using them here would wrongly
+        # pin stage actions of plain parts to the parent process.
         self._serial_actions = frozenset(
             index
-            for index, (action, footprint) in enumerate(
-                zip(actions, footprints, strict=True)
-            )
+            for index, action in enumerate(actions)
             if _action_touches_overlay(action, part_list)
-            or "overlay" in (footprint.reads | footprint.writes)
         )
         self._context = execution_context
         self._actions = list(actions)
